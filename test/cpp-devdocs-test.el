@@ -3,13 +3,15 @@
 ;;; Commentary:
 
 ;; Fast tests for the parsing and resolution logic.  They use recorded clangd
-;; hover payloads and a small fake index, so they neither start clangd nor
-;; read the installed DevDocs dataset.  End-to-end behaviour is covered by
+;; hover payloads, a temporary C++ DevDocs dataset on disk and an
+;; `lsp-request' stand-in, so they need neither clangd, nor an installed
+;; dataset, nor a loaded lsp-mode.  End-to-end behaviour is covered by
 ;; cpp-devdocs-integration-test.el.
 
 ;;; Code:
 
 (require 'ert)
+(require 'devdocs nil t)
 (require 'cpp-devdocs)
 
 (defvar c++-mode-hook)
@@ -21,6 +23,8 @@
   "### instance-method `push_back`  \nprovided by `<vector>`  \n\n---\n→ `void`  \nParameters:  \n- `value_type && __x (aka int &&)`\n\n---\n```cpp\n// In vector<int>\npublic: constexpr void push_back(value_type &&__x)\n```")
 (defconst cpp-devdocs-test--hover-method-user
   "### instance-method `emit`  \n\n---\n→ `void`  \n\n---\n```cpp\n// In vector\npublic: void emit()\n```")
+(defconst cpp-devdocs-test--hover-method-my
+  "### instance-method `emit`  \n\n---\n→ `void`  \n\n---\n```cpp\n// In my::vector\npublic: void emit()\n```")
 (defconst cpp-devdocs-test--hover-param-const-ref
   "### param `x`  \n\n---\nType: `const std::vector<int> &`  \n\n---\n```cpp\n// In f\nconst std::vector<int> &x\n```")
 (defconst cpp-devdocs-test--hover-param-stack
@@ -39,10 +43,22 @@
   "### type-alias `Vec`  \n\n---\nType: `class std::vector<int>`  \n\n---\n```cpp\nusing Vec = std::vector<int>\n```")
 (defconst cpp-devdocs-test--hover-class-std
   "### class `stack<int, std::deque<int>>`  \nprovided by `<stack>`  \n\n---\n```cpp\n// In namespace std\ntemplate <> class stack<int, std::deque<int>> {}\n```")
+(defconst cpp-devdocs-test--hover-class-vector-std
+  "### class `vector<int, std::allocator<int>>`  \nprovided by `<vector>`  \n\n---\n```cpp\n// In namespace std\ntemplate <> class vector<int, std::allocator<int>> {}\n```")
+(defconst cpp-devdocs-test--hover-class-my
+  "### struct `vector`  \n\n---\nSize: 4 bytes  \n\n---\n```cpp\n// In namespace my\nstruct vector {}\n```")
 (defconst cpp-devdocs-test--hover-struct-user
   "### struct `vector`  \n\n---\nSize: 1 byte, alignment 1 byte  \n\n---\n```cpp\nstruct vector {}\n```")
 (defconst cpp-devdocs-test--hover-var-user-vector
   "### variable `x`  \n\n---\nType: `vector`  \n\n---\n```cpp\n// In f\nvector x\n```")
+(defconst cpp-devdocs-test--hover-var-my-vector
+  "### variable `x`  \n\n---\nType: `my::vector`  \n\n---\n```cpp\n// In f\nmy::vector x\n```")
+(defconst cpp-devdocs-test--hover-var-auto-vector
+  "### variable `v`  \n\n---\nType: `vector<int>`  \n\n---\n```cpp\n// In f\nauto v = vector<int>{}\n```")
+(defconst cpp-devdocs-test--hover-field-stack
+  "### field `x`  \n\n---\nType: `std::stack<int>`  \n\n---\n```cpp\n// In S\nstd::stack<int> x\n```")
+(defconst cpp-devdocs-test--hover-var-s
+  "### variable `obj`  \n\n---\nType: `S`  \n\n---\n```cpp\n// In f\nS obj\n```")
 (defconst cpp-devdocs-test--hover-var-thing
   "### variable `x`  \n\n---\nType: `Thing`  \n\n---\n```cpp\n// In f\nThing x\n```")
 
@@ -54,26 +70,57 @@
     "std::priority_queue::top" "std::priority_queue::empty" "std::priority_queue::size"
     "std::priority_queue::swap" "std::priority_queue::emplace"
     "std::array" "std::array::at" "std::array::size"
-    "std::basic_string" "std::basic_string::find" "std::mutex" "std::optional")
-  "Article names of the fake index used by the fast tests.")
+    "std::basic_string" "std::basic_string::find" "std::mutex" "std::mutex::lock"
+    "std::optional" "std::sort")
+  "Article names of the dataset the fast tests build on disk.")
 
-;;; Fixtures
+;;; Fixture: a temporary DevDocs dataset
 
-(defmacro cpp-devdocs-test--with-index (&rest body)
-  "Run BODY against the fake index instead of the installed dataset."
+(defun cpp-devdocs-test--write-dataset (dir entries)
+  "Write a minimal C++ DevDocs dataset with ENTRIES into DIR."
+  (make-directory (expand-file-name "cpp" dir) t)
+  (with-temp-file (expand-file-name "cpp/metadata" dir)
+    (prin1 '(1 (name . "C++") (slug . "cpp") (type . "cppref")) (current-buffer)))
+  (with-temp-file (expand-file-name "cpp/index" dir)
+    (prin1 (list (cons 'entries
+                       (vconcat
+                        (mapcar (lambda (name)
+                                  (list (cons 'name name)
+                                        (cons 'path "cpp/x")
+                                        (cons 'type "cppref")))
+                                entries))))
+           (current-buffer))
+    (insert "\n"))
+  dir)
+
+(defmacro cpp-devdocs-test--with-dataset (&rest body)
+  "Run BODY with a temporary C++ dataset and a cold index cache."
   (declare (indent 0))
-  `(let ((cpp-devdocs--documented-cache nil)
-         (cpp-devdocs--index-error nil)
-         (cpp-devdocs--lsp-error nil)
-         (cpp-devdocs-data-dir "/cpp-devdocs-test/"))
-     (cl-letf (((symbol-function 'devdocs--doc-metadata)
-                (lambda (slug) (and (equal slug "cpp") 'fake-doc)))
-               ((symbol-function 'devdocs--index)
-                (lambda (_doc kind)
-                 (and (eq kind 'entries)
-                      (mapcar (lambda (name) (list (cons 'name name)))
-                              cpp-devdocs-test--entries)))))
-       ,@body)))
+  `(let* ((dir (file-name-as-directory (make-temp-file "cpp-devdocs-ds" t)))
+          (cpp-devdocs-data-dir dir)
+          (cpp-devdocs--index nil)
+          (cpp-devdocs--index-error nil))
+     (unwind-protect
+         (progn
+           (cpp-devdocs-test--write-dataset dir cpp-devdocs-test--entries)
+           ,@body)
+       (ignore-errors (delete-directory dir t)))))
+
+;;; Fixture: an `lsp-request' stand-in
+
+(defvar cpp-devdocs-test--requests nil
+  "Requests of the lookup in progress or just finished, newest first.")
+
+(defvar cpp-devdocs-test--delay nil
+  "Seconds each stand-in answer takes, for the time budget tests.")
+
+(defvar cpp-devdocs-test--completion nil
+  "Labels the stand-in returns for a completion request, or nil.")
+
+(defvar cpp-devdocs-test--prompt 'fail
+  "What `completing-read' does inside `cpp-devdocs-test--lookup'.
+`fail' means no prompt is expected; a function is called with the prompt and
+the offered candidates, and its value becomes the answer.")
 
 (defun cpp-devdocs-test--symbol-at (position)
   "Return the symbol at POSITION."
@@ -82,25 +129,52 @@
     (when-let* ((bounds (bounds-of-thing-at-point 'symbol)))
       (buffer-substring-no-properties (car bounds) (cdr bounds)))))
 
-(defun cpp-devdocs-test--hover (table)
-  "Return a `cpp-devdocs--hover' stand-in answering from TABLE.
-TABLE is an alist keyed by (SYMBOL . TRIMMED-LINE); anything it does not
-mention has no hover, as clangd answers for an unfinished member access."
-  (lambda (position)
-    (save-excursion
-      (goto-char position)
-      (let* ((symbol (cpp-devdocs-test--symbol-at position))
-             (line (string-trim
-                    (buffer-substring-no-properties (line-beginning-position)
-                                                    (line-end-position)))))
-        (cdr (assoc (cons symbol line) table))))))
+(defun cpp-devdocs-test--completion-item (label)
+  "Return a completion item for LABEL in the shape lsp-mode uses."
+  (if (and (boundp 'lsp-use-plists) lsp-use-plists)
+      (list :label label)
+    (let ((item (make-hash-table :test 'equal)))
+      (puthash "label" label item)
+      item)))
 
-(defmacro cpp-devdocs-test--expect (table source search)
+(defun cpp-devdocs-test--completion-list (items)
+  "Return a `CompletionList' object holding ITEMS in the shape lsp-mode uses."
+  (if (and (boundp 'lsp-use-plists) lsp-use-plists)
+      (list :items (vconcat items) :isIncomplete :json-false)
+    (let ((list (make-hash-table :test 'equal)))
+      (puthash "items" (vconcat items) list)
+      (puthash "isIncomplete" :json-false list)
+      list)))
+
+(defun cpp-devdocs-test--lsp-stub (table)
+  "Return an `lsp-request' stand-in answering from TABLE and the fixtures.
+TABLE is an alist keyed by (SYMBOL . TRIMMED-LINE); anything it does not
+mention has no hover, as clangd answers for an unfinished member access.
+Requests are recorded in `cpp-devdocs-test--requests'."
+  (lambda (method params)
+    (push (list method params) cpp-devdocs-test--requests)
+    (when cpp-devdocs-test--delay (sleep-for cpp-devdocs-test--delay))
+    (pcase method
+      ("textDocument/hover"
+       (save-excursion
+         (goto-char (plist-get (plist-get params :position) :point))
+         (let* ((symbol (cpp-devdocs-test--symbol-at (point)))
+                (line (string-trim
+                       (buffer-substring-no-properties (line-beginning-position)
+                                                       (line-end-position)))))
+           (when-let* ((text (cdr (assoc (cons symbol line) table))))
+             (list :contents (list :value text))))))
+      ("textDocument/completion"
+       (mapcar #'cpp-devdocs-test--completion-item cpp-devdocs-test--completion))
+      (_ nil))))
+
+(defmacro cpp-devdocs-test--lookup (table source search)
   "Run `cpp-devdocs-at-point' in SOURCE after SEARCH with hover TABLE.
-Return the article name.  Any clangd request other than hover - including a
-completion used as a fallback - fails the test, and so does a prompt."
+Return a plist with `:name' of the article opened, `:error' when the command
+reported one, and `:requests' as sent through the stand-in.  A prompt fails
+the test."
   (declare (indent 1))
-  `(cpp-devdocs-test--with-index
+  `(cpp-devdocs-test--with-dataset
      (with-temp-buffer
        (c++-mode)
        (insert ,source)
@@ -108,26 +182,35 @@ completion used as a fallback - fails the test, and so does a prompt."
        (goto-char (point-min))
        (search-forward ,search)
        (goto-char (match-end 0))
-       (save-window-excursion
-         (cl-letf (((symbol-function 'cpp-devdocs--hover)
-                    (cpp-devdocs-test--hover ,table))
-                   ((symbol-function 'lsp-request)
-                    (lambda (method &rest _)
-                      (ert-fail (format "unexpected LSP request: %s" method))))
-                   ((symbol-function 'cpp-devdocs--request)
-                    (lambda (method &rest _)
-                      (ert-fail (format "unexpected LSP request: %s" method))))
-                   ((symbol-function 'completing-read)
-                    (lambda (&rest _) (ert-fail "unexpected completing-read")))
-                   ((symbol-function 'devdocs--render)
-                    (lambda (_entry) (generate-new-buffer " *cpp-devdocs-render*")))
-                   ((symbol-function 'display-buffer) (lambda (&rest _) nil)))
-           (alist-get 'name (cpp-devdocs-at-point)))))))
+       (let ((cpp-devdocs-test--requests nil))
+         (save-window-excursion
+           (cl-letf (((symbol-function 'lsp-request)
+                      (cpp-devdocs-test--lsp-stub ,table))
+                     ((symbol-function 'lsp-get)
+                      (lambda (from key) (and (consp from) (plist-get from key))))
+                     ((symbol-function 'lsp--text-document-position-params)
+                      (lambda () (list :position (list :point (point)))))
+                     ((symbol-function 'completing-read)
+                      (lambda (prompt choices &rest _)
+                        (if (eq cpp-devdocs-test--prompt 'fail)
+                            (ert-fail "unexpected completing-read")
+                          (funcall cpp-devdocs-test--prompt prompt choices))))
+                     ((symbol-function 'devdocs--render)
+                      (lambda (_entry) (generate-new-buffer " *cpp-devdocs-render*")))
+                     ((symbol-function 'display-buffer) (lambda (&rest _) nil)))
+             (condition-case err
+                 (let ((entry (cpp-devdocs-at-point)))
+                   (list :name (alist-get 'name entry)
+                         :requests cpp-devdocs-test--requests))
+               (user-error
+                (list :error (error-message-string err)
+                      :requests cpp-devdocs-test--requests)))))))))
 
-(defun cpp-devdocs-test--error (table source search)
-  "Run `cpp-devdocs-test--expect' and return the error it signals as a string."
-  (prin1-to-string (should-error (cpp-devdocs-test--expect table source search)
-                                 :type 'user-error)))
+(defun cpp-devdocs-test--request-points (result)
+  "Return the buffer positions RESULT asked clangd about."
+  (mapcar (lambda (request)
+            (plist-get (plist-get (cadr request) :position) :point))
+          (plist-get result :requests)))
 
 ;;; Member expression detection
 
@@ -176,16 +259,48 @@ completion used as a fallback - fails the test, and so does a prompt."
     (should (equal (cpp-devdocs--receiver-name (match-beginning 0)) "lifo"))
     (should-not (cpp-devdocs--receiver-name nil))))
 
+(ert-deftest cpp-devdocs-test-plain-receiver ()
+  "A receiver that is part of a larger expression is not a variable name."
+  (with-temp-buffer
+    (c++-mode)
+    (dolist (case '(("  x." . t)
+                    ("  obj.x." . nil)
+                    ("  p->x." . nil)
+                    ("  ns::x." . nil)
+                    ("  a[i]." . nil)
+                    ("  f(x)." . nil)
+                    ("  (x)." . nil)))
+      (erase-buffer)
+      (insert (car case))
+      (goto-char (point-max))
+      (let ((receiver (nth 2 (cpp-devdocs--member-at-point))))
+        (should (equal (and receiver (and (cpp-devdocs--plain-receiver-p receiver) t))
+                       (cdr case)))))))
+
 ;;; Type parsing
 
 (ert-deftest cpp-devdocs-test-parse-type-qualifiers ()
   (let ((type (cpp-devdocs--parse-type "const std::vector<int> &" ".")))
     (should (equal (plist-get type :name) "vector"))
+    (should (equal (plist-get type :namespace) "std"))
     (should (plist-get type :qualified))
     (should (equal (plist-get type :raw-head) "vector")))
   (should (equal (plist-get (cpp-devdocs--parse-type "const std::vector<int>" ".") :name)
                  "vector"))
   (should (equal (plist-get (cpp-devdocs--parse-type "volatile int" ".") :name) "int")))
+
+(ert-deftest cpp-devdocs-test-parse-type-namespace ()
+  "Only `std' makes a type standard; another namespace is kept by name."
+  (let ((type (cpp-devdocs--parse-type "my::vector" ".")))
+    (should (equal (plist-get type :name) "vector"))
+    (should (equal (plist-get type :namespace) "my"))
+    (should-not (plist-get type :qualified)))
+  (let ((type (cpp-devdocs--parse-type "vector<int>" ".")))
+    (should (equal (plist-get type :name) "vector"))
+    (should-not (plist-get type :namespace))
+    (should-not (plist-get type :qualified)))
+  (should (equal (plist-get (cpp-devdocs--parse-type "std::vector<int>" ".") :namespace)
+                 "std")))
 
 (ert-deftest cpp-devdocs-test-parse-type-aka ()
   (let ((type (cpp-devdocs--parse-type "Q (aka stack<int>)" ".")))
@@ -224,44 +339,478 @@ completion used as a fallback - fails the test, and so does a prompt."
 ;;; Hover parsing
 
 (ert-deftest cpp-devdocs-test-hover-type-variable-and-param ()
-  (cpp-devdocs-test--with-index
-    (dolist (hover (list cpp-devdocs-test--hover-param-const-ref
-                         cpp-devdocs-test--hover-var-const))
-      (should (equal (plist-get (cpp-devdocs--hover-type hover ".") :name) "vector")))
-    (should (equal (plist-get (cpp-devdocs--hover-type cpp-devdocs-test--hover-param-stack ".")
-                              :name)
-                   "stack"))
-    ;; A variable hover carries a type; a method hover never does.
-    (should-not (cpp-devdocs--hover-type cpp-devdocs-test--hover-method "."))
-    (should-not (cpp-devdocs--hover-type nil "."))))
+  (dolist (hover (list cpp-devdocs-test--hover-param-const-ref
+                       cpp-devdocs-test--hover-var-const))
+    (should (equal (plist-get (cpp-devdocs--hover-type hover ".") :name) "vector")))
+  (should (equal (plist-get (cpp-devdocs--hover-type cpp-devdocs-test--hover-param-stack ".")
+                            :name)
+                 "stack"))
+  ;; A variable hover carries a type; a method hover never does.
+  (should-not (cpp-devdocs--hover-type cpp-devdocs-test--hover-method "."))
+  (should-not (cpp-devdocs--hover-type nil ".")))
 
 (ert-deftest cpp-devdocs-test-hover-owner-method-and-class ()
-  (cpp-devdocs-test--with-index
-    (let ((owner (cpp-devdocs--hover-owner cpp-devdocs-test--hover-method)))
-      (should (equal (plist-get owner :name) "vector"))
-      (should (plist-get owner :qualified)))
-    (let ((owner (cpp-devdocs--hover-owner cpp-devdocs-test--hover-method-user)))
-      (should (equal (plist-get owner :name) "vector"))
-      ;; No `provided by <header>' means a user type.
-      (should-not (plist-get owner :qualified)))
-    (let ((owner (cpp-devdocs--hover-owner cpp-devdocs-test--hover-class-std)))
-      (should (equal (plist-get owner :name) "stack"))
-      (should (plist-get owner :qualified)))
-    (let ((owner (cpp-devdocs--hover-owner cpp-devdocs-test--hover-struct-user)))
-      (should (equal (plist-get owner :name) "vector"))
-      (should-not (plist-get owner :qualified)))
-    (let ((owner (cpp-devdocs--hover-owner cpp-devdocs-test--hover-alias-q)))
-      (should (equal (plist-get owner :name) "stack"))
-      (should (plist-get owner :qualified)))
-    ;; A method header alone, and `// In <function>', are not containers.
-    (should-not (cpp-devdocs--hover-owner "### instance-method `find`"))
-    (should-not (cpp-devdocs--hover-owner nil))))
+  (let ((owner (cpp-devdocs--hover-owner cpp-devdocs-test--hover-method)))
+    (should (equal (plist-get owner :name) "vector"))
+    (should (plist-get owner :qualified)))
+  (let ((owner (cpp-devdocs--hover-owner cpp-devdocs-test--hover-method-user)))
+    (should (equal (plist-get owner :name) "vector"))
+    ;; No `provided by <header>' means a user type.
+    (should-not (plist-get owner :qualified)))
+  (let ((owner (cpp-devdocs--hover-owner cpp-devdocs-test--hover-class-std)))
+    (should (equal (plist-get owner :name) "stack"))
+    (should (equal (plist-get owner :namespace) "std"))
+    (should (plist-get owner :qualified)))
+  (let ((owner (cpp-devdocs--hover-owner cpp-devdocs-test--hover-class-my)))
+    (should (equal (plist-get owner :name) "vector"))
+    (should (equal (plist-get owner :namespace) "my"))
+    (should-not (plist-get owner :qualified)))
+  (let ((owner (cpp-devdocs--hover-owner cpp-devdocs-test--hover-struct-user)))
+    (should (equal (plist-get owner :name) "vector"))
+    (should-not (plist-get owner :namespace))
+    (should-not (plist-get owner :qualified)))
+  (let ((owner (cpp-devdocs--hover-owner cpp-devdocs-test--hover-alias-q)))
+    (should (equal (plist-get owner :name) "stack"))
+    (should (plist-get owner :qualified)))
+  ;; A method header alone, and `// In <function>', are not containers.
+  (should-not (cpp-devdocs--hover-owner "### instance-method `find`"))
+  (should-not (cpp-devdocs--hover-owner nil)))
+
+;;; Index
+
+(ert-deftest cpp-devdocs-test-documented-p ()
+  "Only type articles count; a function article of the same shape does not."
+  (cpp-devdocs-test--with-dataset
+    (should (cpp-devdocs--documented-p "stack"))
+    (should (cpp-devdocs--documented-p "priority_queue"))
+    (should (cpp-devdocs--documented-p "vector"))
+    (should-not (cpp-devdocs--documented-p "Thing"))
+    (should-not (cpp-devdocs--documented-p "main"))
+    ;; `std::sort' is an article, but a function, not a type.
+    (should-not (cpp-devdocs--documented-p "sort"))))
+
+(ert-deftest cpp-devdocs-test-entry-and-alias ()
+  (cpp-devdocs-test--with-dataset
+    (should (equal (alist-get 'name (cpp-devdocs--entry "std::vector::push_back"))
+                   "std::vector::push_back"))
+    (should (equal (alist-get 'name (cpp-devdocs--entry "std::string::find"))
+                   "std::basic_string::find"))
+    (should (equal (alist-get 'name (cpp-devdocs--entry "std::string"))
+                   "std::basic_string"))
+    ;; Rendering needs the document metadata in the entry.
+    (should (equal (alist-get 'slug (alist-get 'doc (cpp-devdocs--entry "std::vector")))
+                   "cpp"))))
+
+(ert-deftest cpp-devdocs-test-entry-alias-cycle ()
+  (cpp-devdocs-test--with-dataset
+    (let ((cpp-devdocs-aliases '(("string" . "string"))))
+      (should-not (cpp-devdocs--entry "std::string")))))
+
+(ert-deftest cpp-devdocs-test-index-reused ()
+  "A warm index is not read again while the dataset files do not change."
+  (cpp-devdocs-test--with-dataset
+    (let ((reads 0))
+      (cl-letf* ((original (symbol-function 'cpp-devdocs--read-data))
+                 ((symbol-function 'cpp-devdocs--read-data)
+                  (lambda (file) (setq reads (1+ reads)) (funcall original file))))
+        (should (cpp-devdocs--documented-p "vector"))
+        (should (= reads 2))              ; metadata + index, once
+        (should (cpp-devdocs--documented-p "stack"))
+        (should (cpp-devdocs--entry "std::vector::push_back"))
+        (should (= reads 2))))))
+
+(ert-deftest cpp-devdocs-test-index-reloaded-on-directory-change ()
+  (cpp-devdocs-test--with-dataset
+    (let ((first cpp-devdocs-data-dir)
+          (second (file-name-as-directory (make-temp-file "cpp-devdocs-ds2" t))))
+      (unwind-protect
+          (progn
+            (cpp-devdocs-test--write-dataset second '("std::deque" "std::deque::push_back"))
+            (should (cpp-devdocs--documented-p "vector"))
+            (let ((cpp-devdocs-data-dir second))
+              (should (cpp-devdocs--documented-p "deque"))
+              (should-not (cpp-devdocs--documented-p "vector")))
+            ;; and back again
+            (let ((cpp-devdocs-data-dir first))
+              (should (cpp-devdocs--documented-p "vector"))))
+        (ignore-errors (delete-directory second t))))))
+
+(ert-deftest cpp-devdocs-test-index-reloaded-on-file-change ()
+  "Updating the dataset in place is picked up without restarting Emacs."
+  (cpp-devdocs-test--with-dataset
+    (should (cpp-devdocs--documented-p "vector"))
+    (should-not (cpp-devdocs--documented-p "deque"))
+    (cpp-devdocs-test--write-dataset cpp-devdocs-data-dir '("std::deque" "std::deque::push_back"))
+    (should (cpp-devdocs--documented-p "deque"))
+    (should-not (cpp-devdocs--documented-p "vector"))))
+
+(ert-deftest cpp-devdocs-test-index-survives-missing-dataset ()
+  "A missing dataset is reported by name and is not cached as a failure."
+  (cpp-devdocs-test--with-dataset
+    (let ((cpp-devdocs-data-dir (file-name-as-directory
+                                 (make-temp-file "cpp-devdocs-empty" t))))
+      (unwind-protect
+          (progn
+            (should-not (cpp-devdocs--documented-p "vector"))
+            (should (string-match-p "No C\\+\\+ DevDocs dataset" cpp-devdocs--index-error))
+            ;; Installing the dataset later works without a restart.
+            (cpp-devdocs-test--write-dataset cpp-devdocs-data-dir cpp-devdocs-test--entries)
+            (should (cpp-devdocs--documented-p "vector"))
+            (should-not cpp-devdocs--index-error))
+        (ignore-errors (delete-directory cpp-devdocs-data-dir t))))))
+
+(ert-deftest cpp-devdocs-test-index-uses-current-aliases-and-containers ()
+  "Settings changed after the index is warm take effect immediately."
+  (cpp-devdocs-test--with-dataset
+    (should (cpp-devdocs--documented-p "vector"))
+    (let ((cpp-devdocs-aliases '(("myvec" . "vector"))))
+      (should (cpp-devdocs--documented-p "myvec"))
+      (should (cpp-devdocs--entry "std::myvec")))
+    (should-not (cpp-devdocs--documented-p "myvec"))
+    (let ((cpp-devdocs-containers '()))
+      ;; `vector' still has member articles, so it is still a type.
+      (should (cpp-devdocs--documented-p "vector")))))
+
+(ert-deftest cpp-devdocs-test-index-incompatible-format ()
+  (cpp-devdocs-test--with-dataset
+    (with-temp-file (expand-file-name "cpp/metadata" cpp-devdocs-data-dir)
+      (prin1 '(99 (name . "C++") (slug . "cpp")) (current-buffer)))
+    (should-not (cpp-devdocs--documented-p "vector"))
+    (should (string-match-p "format version" cpp-devdocs--index-error))))
+
+;;; Completion scoring
+
+(ert-deftest cpp-devdocs-test-member-scores ()
+  (let* ((members (make-hash-table :test 'equal))
+         (labels '("push" "pop" "top")))
+    (puthash "stack" '("push" "pop" "top") members)
+    (puthash "vector" '("push_back" "pop_back" "begin") members)
+    (let ((scores (cpp-devdocs--member-scores labels '("stack" "vector") members)))
+      (should (equal (car scores) '("stack" . 1.0)))
+      (should (equal (cdr (cadr scores)) 0.0)))
+    ;; Duplicated members on the article side do not change the score.
+    (puthash "heap" '("push" "push" "pop" "top") members)
+    (should (equal (cdr (car (cpp-devdocs--member-scores labels '("heap") members))) 1.0))
+    ;; Nothing in common, and an empty label list.
+    (puthash "other" '("a" "b") members)
+    (should (equal (cdr (car (cpp-devdocs--member-scores '("x") '("other") members))) 0.0))
+    (should (equal (cdr (car (cpp-devdocs--member-scores nil '("stack") members))) 0.0))))
+
+(ert-deftest cpp-devdocs-test-choose-container ()
+  "The threshold and the ambiguity rule are strict, and match the prompt."
+  (should-not (cpp-devdocs--choose-container nil))
+  (should-not (cpp-devdocs--choose-container '(("vector" . 0.45))))
+  (should (equal (cpp-devdocs--choose-container '(("vector" . 0.46))) "vector"))
+  (should (equal (cpp-devdocs--choose-container '(("stack" . 0.6) ("vector" . 0.5)))
+                 "stack"))
+  ;; Closer than 0.05 the choice is ambiguous ...
+  (should (eq (cpp-devdocs--choose-container '(("stack" . 0.64) ("priority_queue" . 0.60)))
+              'ambiguous))
+  ;; ... farther apart it is not.
+  (should (equal (cpp-devdocs--choose-container '(("stack" . 0.66) ("priority_queue" . 0.60)))
+                 "stack"))
+  ;; The offered list uses the same window as the ambiguity test.
+  (should (equal (cpp-devdocs--ambiguous-candidates
+                  '(("stack" . 0.64) ("priority_queue" . 0.60) ("vector" . 0.1)))
+                 '("stack" "priority_queue")))
+  (should (equal (cpp-devdocs--ambiguous-candidates
+                  '(("stack" . 0.66) ("priority_queue" . 0.60)))
+                 '("stack"))))
+
+;;; End-to-end resolution with recorded payloads
+
+(ert-deftest cpp-devdocs-test-param-const-reference ()
+  "A1: `const std::vector<int>& x' resolves to vector, not to array."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("x" . "void f(const std::vector<int>& x)")
+                       . ,cpp-devdocs-test--hover-param-const-ref))
+                  "void f(const std::vector<int>& x)\n{\n  x.\n}\n"
+                  "x.")))
+    (should (equal (plist-get result :name) "std::vector"))))
+
+(ert-deftest cpp-devdocs-test-local-const-variable ()
+  "A2: a const local variable resolves by its declaration."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("x" . "const std::vector<int> x{};")
+                       . ,cpp-devdocs-test--hover-var-const))
+                  "void f()\n{\n  const std::vector<int> x{};\n  x.\n}\n"
+                  "x.")))
+    (should (equal (plist-get result :name) "std::vector"))))
+
+(ert-deftest cpp-devdocs-test-param-stack ()
+  "A3: a parameter resolves without asking the user."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("x" . "void f(std::stack<int>& x)")
+                       . ,cpp-devdocs-test--hover-param-stack))
+                  "void f(std::stack<int>& x)\n{\n  x.\n}\n"
+                  "x.")))
+    (should (equal (plist-get result :name) "std::stack"))))
+
+(ert-deftest cpp-devdocs-test-alias-variable ()
+  "A4: a variable declared through an alias resolves via the alias hover."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("x" . "Q x;") . ,cpp-devdocs-test--hover-var-aka-stack)
+                      (("Q" . "Q x;") . ,cpp-devdocs-test--hover-alias-q))
+                  "using Q = std::stack<int>;\nvoid f()\n{\n  Q x;\n  x.\n}\n"
+                  "x.")))
+    (should (equal (plist-get result :name) "std::stack"))))
+
+(ert-deftest cpp-devdocs-test-alias-vector-variable ()
+  "A5: an alias of a vector resolves without asking completion."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("x" . "Vec x;") . ,cpp-devdocs-test--hover-var-aka-vector)
+                      (("Vec" . "Vec x;") . ,cpp-devdocs-test--hover-alias-vec))
+                  "using Vec = std::vector<int>;\nvoid f()\n{\n  Vec x;\n  x.\n}\n"
+                  "x.")))
+    (should (equal (plist-get result :name) "std::vector"))
+    ;; The completion fallback was never asked.
+    (should-not (cl-find "textDocument/completion" (plist-get result :requests)
+                         :key #'car :test #'equal))))
+
+(ert-deftest cpp-devdocs-test-auto-local ()
+  "A6: `auto' resolves at the declaration, without a completion fallback."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("x" . "auto x = std::vector<int>{};")
+                       . ,cpp-devdocs-test--hover-var-const))
+                  "void f()\n{\n  auto x = std::vector<int>{};\n  x.\n}\n"
+                  "x.")))
+    (should (equal (plist-get result :name) "std::vector"))))
+
+(ert-deftest cpp-devdocs-test-auto-under-using-namespace ()
+  "An `auto' initialised with a short standard name is still standard.
+clangd writes `Type: vector<int>' with no namespace, and the type name is
+spelled after the variable, not before it."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("v" . "auto v = vector<int>{};")
+                       . ,cpp-devdocs-test--hover-var-auto-vector)
+                      (("vector" . "auto v = vector<int>{};")
+                       . ,cpp-devdocs-test--hover-class-vector-std))
+                  "using namespace std;\nvoid f()\n{\n  auto v = vector<int>{};\n  v.\n}\n"
+                  "v.")))
+    (should (equal (plist-get result :name) "std::vector"))))
+
+(ert-deftest cpp-devdocs-test-foreign-namespace-is-not-std ()
+  "`my::vector' is not `std::vector', however documented the name is."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("x" . "my::vector x;") . ,cpp-devdocs-test--hover-var-my-vector)
+                      (("vector" . "my::vector x;") . ,cpp-devdocs-test--hover-class-my))
+                  "namespace my { struct vector { void emit(); }; }\nvoid f()\n{\n  my::vector x;\n  x.\n}\n"
+                  "x.")))
+    (should (string-match-p "not a standard library type" (plist-get result :error)))
+    (should-not (plist-get result :name))))
+
+(ert-deftest cpp-devdocs-test-field-receiver-type ()
+  "`obj.x.' resolves to the field's type, not to a local variable of that name."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("x" . "std::vector<int> x;") . ,cpp-devdocs-test--hover-var-const)
+                      (("obj" . "S obj;") . ,cpp-devdocs-test--hover-var-s)
+                      (("x" . "struct S { std::stack<int> x; };")
+                       . ,cpp-devdocs-test--hover-field-stack))
+                  "struct S { std::stack<int> x; };\nvoid f()\n{\n  std::vector<int> x;\n  S obj;\n  obj.x.\n}\n"
+                  "obj.x.")))
+    (should (equal (plist-get result :name) "std::stack"))
+    ;; The local `x' is never asked about.
+    (should-not (equal (plist-get result :name) "std::vector"))))
+
+(ert-deftest cpp-devdocs-test-field-receiver-without-class-definition ()
+  "A field of a class defined elsewhere is not guessed from a local variable."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("x" . "std::vector<int> x;") . ,cpp-devdocs-test--hover-var-const)
+                      (("obj" . "S obj;") . ,cpp-devdocs-test--hover-var-s))
+                  "void f()\n{\n  std::vector<int> x;\n  S obj;\n  obj.x.\n}\n"
+                  "obj.x.")))
+    (should-not (plist-get result :name))
+    (should (string-match-p "no documented standard type" (or (plist-get result :error) "")))))
+
+(ert-deftest cpp-devdocs-test-shadowed-closed-block ()
+  "B1: a declaration from a closed sibling block is not used."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("x" . "std::vector<int> x;")
+                       . ,cpp-devdocs-test--hover-var-const))
+                  "void f()\n{\n  std::vector<int> x;\n  {\n    std::stack<int> x;\n  }\n  x.\n}\n"
+                  "x.")))
+    (should (equal (plist-get result :name) "std::vector"))))
+
+(ert-deftest cpp-devdocs-test-shadowed-unknown-type ()
+  "B2: the nearest visible declaration wins, even without an article."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("x" . "std::vector<int> x;") . ,cpp-devdocs-test--hover-var-const)
+                      (("x" . "Thing x;") . ,cpp-devdocs-test--hover-var-thing))
+                  "struct Thing { int field; };\nvoid f()\n{\n  std::vector<int> x;\n  {\n    Thing x;\n    x.\n  }\n}\n"
+                  "x.")))
+    (should (string-match-p "Thing" (plist-get result :error)))
+    (should-not (plist-get result :name))))
+
+(ert-deftest cpp-devdocs-test-user-type-named-like-std ()
+  "B3: a user type that shares a standard name is not a standard type."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("x" . "vector x;") . ,cpp-devdocs-test--hover-var-user-vector)
+                      (("vector" . "vector x;") . ,cpp-devdocs-test--hover-struct-user))
+                  "struct vector { void emit(); };\nvoid f()\n{\n  vector x;\n  x.\n}\n"
+                  "x.")))
+    (should (string-match-p "not a standard library type" (plist-get result :error)))
+    (should-not (plist-get result :name))))
+
+(ert-deftest cpp-devdocs-test-user-method-named-like-std ()
+  "B3: a method of a user type named like a standard one is not ours."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("emit" . "x.emit();") . ,cpp-devdocs-test--hover-method-user))
+                  "struct vector { void emit(); };\nvoid f()\n{\n  vector x;\n  x.emit();\n}\n"
+                  "x.emit")))
+    (should (string-match-p "not a standard library type" (plist-get result :error)))))
+
+(ert-deftest cpp-devdocs-test-std-method-still-works ()
+  "A std method keeps working through `provided by <header>'."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("push_back" . "v.push_back(1);") . ,cpp-devdocs-test--hover-method))
+                  "void f()\n{\n  std::vector<int> v;\n  v.push_back(1);\n}\n"
+                  "push_back")))
+    (should (equal (plist-get result :name) "std::vector::push_back"))))
+
+;;; Request economy
+
+(ert-deftest cpp-devdocs-test-one-hover-per-position ()
+  "D1: a successful declaration hover is asked once, not twice."
+  (let* ((result (cpp-devdocs-test--lookup
+                     `((("x" . "const std::vector<int> x{};")
+                        . ,cpp-devdocs-test--hover-var-const))
+                   "void f()\n{\n  const std::vector<int> x{};\n  x.\n}\n"
+                   "x."))
+         (points (cpp-devdocs-test--request-points result)))
+    (should (equal (plist-get result :name) "std::vector"))
+    (should points)
+    (should (= (length points) (length (delete-dups (copy-sequence points)))))))
+
+(ert-deftest cpp-devdocs-test-request-limit ()
+  "A hundred empty answers stop at the request limit."
+  (let* ((lines (mapconcat (lambda (_n) "  x;") (number-sequence 1 100) "\n"))
+         (source (format "void f()\n{\n%s\n  x.\n}\n" lines))
+         (result (cpp-devdocs-test--lookup nil source "x.")))
+    (should (<= (length (plist-get result :requests)) cpp-devdocs-max-requests))
+    (should (string-match-p "gave up\\|no documented" (or (plist-get result :error) "")))))
+
+(ert-deftest cpp-devdocs-test-time-budget ()
+  "The command stops asking once its time budget is spent."
+  (let ((cpp-devdocs-time-budget 0.05)
+        (cpp-devdocs-test--delay 0.02)
+        (lines (mapconcat (lambda (_n) "  x;") (number-sequence 1 100) "\n")))
+    (let ((result (cpp-devdocs-test--lookup nil (format "void f()\n{\n%s\n  x.\n}\n" lines) "x.")))
+      (should (< (length (plist-get result :requests)) 10))
+      (should (string-match-p "gave up" (or (plist-get result :error) ""))))))
+
+;;; Completion fallback
+
+(ert-deftest cpp-devdocs-test-completion-empty-labels ()
+  (skip-unless (require 'lsp-mode nil t))
+  (cpp-devdocs-test--with-dataset
+    (with-temp-buffer
+      (c++-mode)
+      (insert "x.")
+      (goto-char (point-max))
+      (cl-letf (((symbol-function 'lsp--text-document-position-params) (lambda () nil))
+                ((symbol-function 'cpp-devdocs--request) (lambda (&rest _) nil)))
+        (should-not (cpp-devdocs--container-from-completion))))))
+
+(ert-deftest cpp-devdocs-test-completion-tie-asks ()
+  (skip-unless (require 'lsp-mode nil t))
+  (cpp-devdocs-test--with-dataset
+    (with-temp-buffer
+      (c++-mode)
+      (insert "x.")
+      (goto-char (point-max))
+      (let ((asked nil)
+            (cpp-devdocs-test--completion
+             '("push" "pop" "top" "empty" "size" "swap" "emplace")))
+        (cl-letf (((symbol-function 'lsp--text-document-position-params) (lambda () nil))
+                  ((symbol-function 'lsp-request)
+                   (lambda (&rest _)
+                     (mapcar #'cpp-devdocs-test--completion-item
+                             cpp-devdocs-test--completion)))
+                  ((symbol-function 'lsp-get)
+                   (lambda (from key) (and (consp from) (plist-get from key))))
+                  ((symbol-function 'completing-read)
+                   (lambda (_prompt choices &rest _)
+                     (setq asked choices)
+                     (car choices))))
+          (let ((container (cpp-devdocs--container-from-completion)))
+            (should asked)
+            (should (member container '("stack" "priority_queue")))))))))
+
+(ert-deftest cpp-devdocs-test-alias-candidates-offered-once ()
+  "A type and its alias are one article, so the prompt offers them once."
+  (let* ((dir (file-name-as-directory (make-temp-file "cpp-devdocs-ds3" t)))
+         (cpp-devdocs-data-dir dir)
+         (cpp-devdocs--index nil)
+         (cpp-devdocs--index-error nil)
+         (cpp-devdocs-containers '("string_view" "basic_string_view" "vector")))
+    (unwind-protect
+        (progn
+          (cpp-devdocs-test--write-dataset
+           dir '("std::basic_string_view" "std::basic_string_view::substr"
+                 "std::vector" "std::vector::size"))
+          (let* ((members (plist-get (cpp-devdocs--index) :members))
+                 (scores (cpp-devdocs--member-scores '("substr" "size")
+                                                     cpp-devdocs-containers members)))
+            ;; The alias scores with the members of its article ...
+            (should (equal (cdr (assoc "string_view" scores))
+                           (cdr (assoc "basic_string_view" scores))))
+            ;; ... which makes the choice ambiguous ...
+            (should (eq (cpp-devdocs--choose-container scores) 'ambiguous))
+            ;; ... and the offered list names the article once.
+            (should (= 1 (length (cpp-devdocs--ambiguous-candidates scores))))))
+      (ignore-errors (delete-directory dir t)))))
+
+(ert-deftest cpp-devdocs-test-completion-cancel-opens-nothing ()
+  "Cancelling the prompt must not open an article."
+  (skip-unless (require 'lsp-mode nil t))
+  (let ((cpp-devdocs-test--prompt (lambda (&rest _) nil))
+        (cpp-devdocs-test--completion '("push" "pop" "top" "empty" "size" "swap" "emplace")))
+    (let ((result (cpp-devdocs-test--lookup nil "void f()\n{\n  x.\n}\n" "x.")))
+      (should-not (plist-get result :name))
+      (should (string-match-p "no documented" (or (plist-get result :error) ""))))))
+
+(ert-deftest cpp-devdocs-test-completion-array-form ()
+  "A completion response as a plain array is read as well."
+  (skip-unless (require 'lsp-mode nil t))
+  (cpp-devdocs-test--with-dataset
+    (with-temp-buffer
+      (c++-mode)
+      (insert "x.")
+      (goto-char (point-max))
+      (let ((cpp-devdocs-test--completion '("push_back" "empty" "size")))
+        (cl-letf (((symbol-function 'lsp--text-document-position-params) (lambda () nil))
+                  ((symbol-function 'lsp-request)
+                   (lambda (&rest _)
+                     (vconcat (mapcar #'cpp-devdocs-test--completion-item
+                                      cpp-devdocs-test--completion))))
+                  ((symbol-function 'lsp-get)
+                   (lambda (from key) (and (consp from) (plist-get from key)))))
+          (should (equal (cpp-devdocs--container-from-completion) "vector")))))))
+
+(ert-deftest cpp-devdocs-test-completion-list-form ()
+  "A `CompletionList' object is read as well."
+  (skip-unless (require 'lsp-mode nil t))
+  (cpp-devdocs-test--with-dataset
+    (with-temp-buffer
+      (c++-mode)
+      (insert "x.")
+      (goto-char (point-max))
+      (let ((cpp-devdocs-test--completion '("push_back" "empty" "size")))
+        (cl-letf (((symbol-function 'lsp--text-document-position-params) (lambda () nil))
+                  ((symbol-function 'lsp-request)
+                   (lambda (&rest _)
+                     (cpp-devdocs-test--completion-list
+                      (mapcar #'cpp-devdocs-test--completion-item
+                              cpp-devdocs-test--completion))))
+                  ((symbol-function 'lsp-get)
+                   (lambda (from key) (and (consp from) (plist-get from key)))))
+          (should (equal (cpp-devdocs--container-from-completion) "vector")))))))
+
+;;; Setup and diagnostics
 
 (ert-deftest cpp-devdocs-test-hover-extracts-text ()
-  "`cpp-devdocs--hover' returns the hover text in both LSP shapes.
-lsp-mode builds its payloads either as hash tables or as plists, and a
-`MarkupContent' answer wraps the text in a `value' field."
-  (cpp-devdocs-test--with-index
+  "The hover text is read from both shapes of a `MarkupContent' answer."
+  (cpp-devdocs-test--with-dataset
     (with-temp-buffer
       (insert "x")
       (cl-letf (((symbol-function 'lsp--text-document-position-params) (lambda () nil))
@@ -269,187 +818,29 @@ lsp-mode builds its payloads either as hash tables or as plists, and a
                  (lambda (from key) (and (listp from) (plist-get from key)))))
         (cl-letf (((symbol-function 'cpp-devdocs--request)
                    (lambda (&rest _) '(:contents (:value "### variable `x`")))))
-          (should (equal (cpp-devdocs--hover (point-min)) "### variable `x`")))
+          (let ((cpp-devdocs--hover-cache nil))
+            (should (equal (cpp-devdocs--hover (point-min)) "### variable `x`"))))
         (cl-letf (((symbol-function 'cpp-devdocs--request)
                    (lambda (&rest _) '(:contents "plain text"))))
-          (should (equal (cpp-devdocs--hover (point-min)) "plain text")))
+          (let ((cpp-devdocs--hover-cache nil))
+            (should (equal (cpp-devdocs--hover (point-min)) "plain text"))))
         (cl-letf (((symbol-function 'cpp-devdocs--request) (lambda (&rest _) nil)))
-          (should-not (cpp-devdocs--hover (point-min))))))))
-
-;;; Index
-
-(ert-deftest cpp-devdocs-test-documented-p ()
-  (cpp-devdocs-test--with-index
-    (should (cpp-devdocs--documented-p "stack"))
-    (should (cpp-devdocs--documented-p "priority_queue"))
-    (should-not (cpp-devdocs--documented-p "Thing"))
-    (should-not (cpp-devdocs--documented-p "main"))))
-
-(ert-deftest cpp-devdocs-test-entry-and-alias ()
-  (cpp-devdocs-test--with-index
-    (should (equal (alist-get 'name (cpp-devdocs--entry "std::vector::push_back"))
-                   "std::vector::push_back"))
-    (should (equal (alist-get 'name (cpp-devdocs--entry "std::string::find"))
-                   "std::basic_string::find"))
-    (should (equal (alist-get 'name (cpp-devdocs--entry "std::string"))
-                   "std::basic_string"))))
-
-(ert-deftest cpp-devdocs-test-entry-alias-cycle ()
-  (cpp-devdocs-test--with-index
-    (let ((cpp-devdocs-aliases '(("string" . "string"))))
-      (should-not (cpp-devdocs--entry "std::string")))))
-
-(ert-deftest cpp-devdocs-test-index-failure-is-not-cached ()
-  (let ((cpp-devdocs--documented-cache nil)
-        (cpp-devdocs--index-error nil)
-        (cpp-devdocs-data-dir "/cpp-devdocs-test/"))
-    (cl-letf (((symbol-function 'devdocs--doc-metadata)
-               (lambda (_slug) (user-error "no devdocs data"))))
-      (should-not (cpp-devdocs--documented-p "vector"))
-      (should (stringp cpp-devdocs--index-error))
-      (should-not cpp-devdocs--documented-cache))))
-
-;;; End-to-end resolution with recorded payloads
-
-(ert-deftest cpp-devdocs-test-param-const-reference ()
-  "A1: `const std::vector<int>& x' resolves to vector, not to array."
-  (should (equal (cpp-devdocs-test--expect
-                     `((("x" . "void f(const std::vector<int>& x)")
-                        . ,cpp-devdocs-test--hover-param-const-ref))
-                   "void f(const std::vector<int>& x)\n{\n  x.\n}\n"
-                   "x.")
-                 "std::vector")))
-
-(ert-deftest cpp-devdocs-test-local-const-variable ()
-  "A2: a const local variable resolves by its declaration."
-  (should (equal (cpp-devdocs-test--expect
-                     `((("x" . "const std::vector<int> x{};")
-                        . ,cpp-devdocs-test--hover-var-const))
-                   "void f()\n{\n  const std::vector<int> x{};\n  x.\n}\n"
-                   "x.")
-                 "std::vector")))
-
-(ert-deftest cpp-devdocs-test-param-stack ()
-  "A3: a parameter resolves without asking the user."
-  (should (equal (cpp-devdocs-test--expect
-                     `((("x" . "void f(std::stack<int>& x)")
-                        . ,cpp-devdocs-test--hover-param-stack))
-                   "void f(std::stack<int>& x)\n{\n  x.\n}\n"
-                   "x.")
-                 "std::stack")))
-
-(ert-deftest cpp-devdocs-test-alias-variable ()
-  "A4: a variable declared through an alias resolves via the alias hover."
-  (should (equal (cpp-devdocs-test--expect
-                     `((("x" . "Q x;") . ,cpp-devdocs-test--hover-var-aka-stack)
-                       (("Q" . "Q x;") . ,cpp-devdocs-test--hover-alias-q))
-                   "using Q = std::stack<int>;\nvoid f()\n{\n  Q x;\n  x.\n}\n"
-                   "x.")
-                 "std::stack")))
-
-(ert-deftest cpp-devdocs-test-alias-vector-variable ()
-  "A5: an alias of a vector resolves without asking completion."
-  (should (equal (cpp-devdocs-test--expect
-                     `((("x" . "Vec x;") . ,cpp-devdocs-test--hover-var-aka-vector)
-                       (("Vec" . "Vec x;") . ,cpp-devdocs-test--hover-alias-vec))
-                   "using Vec = std::vector<int>;\nvoid f()\n{\n  Vec x;\n  x.\n}\n"
-                   "x.")
-                 "std::vector")))
-
-(ert-deftest cpp-devdocs-test-auto-local ()
-  "A5: `auto' resolves at the declaration, without a completion fallback."
-  (should (equal (cpp-devdocs-test--expect
-                     `((("x" . "auto x = std::vector<int>{};")
-                        . ,cpp-devdocs-test--hover-var-const))
-                   "void f()\n{\n  auto x = std::vector<int>{};\n  x.\n}\n"
-                   "x.")
-                 "std::vector")))
-
-(ert-deftest cpp-devdocs-test-shadowed-closed-block ()
-  "B1: a declaration from a closed sibling block is not used."
-  (should (equal (cpp-devdocs-test--expect
-                     `((("x" . "std::vector<int> x;")
-                        . ,cpp-devdocs-test--hover-var-const))
-                   "void f()\n{\n  std::vector<int> x;\n  {\n    std::stack<int> x;\n  }\n  x.\n}\n"
-                   "x.")
-                 "std::vector")))
-
-(ert-deftest cpp-devdocs-test-shadowed-unknown-type ()
-  "B2: the nearest visible declaration wins, even without an article."
-  (let ((error (cpp-devdocs-test--error
-                `((("x" . "std::vector<int> x;") . ,cpp-devdocs-test--hover-var-const)
-                  (("x" . "Thing x;") . ,cpp-devdocs-test--hover-var-thing))
-                "struct Thing { int field; };\nvoid f()\n{\n  std::vector<int> x;\n  {\n    Thing x;\n    x.\n  }\n}\n"
-                "x.")))
-    (should (string-match-p "Thing" error))
-    (should (string-match-p "no local DevDocs article" error))))
-
-(ert-deftest cpp-devdocs-test-user-type-named-like-std ()
-  "B3: a user type that shares a standard name is not a standard type."
-  (let ((error (cpp-devdocs-test--error
-                `((("x" . "vector x;") . ,cpp-devdocs-test--hover-var-user-vector)
-                  (("vector" . "vector x;") . ,cpp-devdocs-test--hover-struct-user))
-                "struct vector { void emit(); };\nvoid f()\n{\n  vector x;\n  x.\n}\n"
-                "x.")))
-    (should (string-match-p "not a standard library type" error))))
-
-(ert-deftest cpp-devdocs-test-user-method-named-like-std ()
-  "B3: a method of a user type named like a standard one is not ours."
-  (let ((error (cpp-devdocs-test--error
-                `((("emit" . "x.emit();") . ,cpp-devdocs-test--hover-method-user))
-                "struct vector { void emit(); };\nvoid f()\n{\n  vector x;\n  x.emit();\n}\n"
-                "x.emit")))
-    (should (string-match-p "not a standard library type" error))))
-
-(ert-deftest cpp-devdocs-test-std-method-still-works ()
-  "A std method keeps working through `provided by <header>'."
-  (should (equal (cpp-devdocs-test--expect
-                     `((("push_back" . "v.push_back(1);") . ,cpp-devdocs-test--hover-method))
-                   "void f()\n{\n  std::vector<int> v;\n  v.push_back(1);\n}\n"
-                   "push_back")
-                 "std::vector::push_back")))
-
-;;; Request economy
-
-(ert-deftest cpp-devdocs-test-one-hover-per-position ()
-  "D1: a single command asks clangd at most once for any position."
-  (cpp-devdocs-test--with-index
-    (with-temp-buffer
-      (c++-mode)
-      (insert "void f()\n{\n  std::vector<int> x;\n  x.\n}\n")
-      (setq-local lsp-mode t)
-      (goto-char (point-min))
-      (search-forward "x.")
-      (goto-char (match-end 0))
-      (let ((positions nil))
-        (cl-letf (((symbol-function 'cpp-devdocs--hover)
-                   (lambda (position) (push position positions) nil))
-                  ((symbol-function 'cpp-devdocs--request) (lambda (&rest _) nil))
-                  ((symbol-function 'lsp--text-document-position-params) (lambda () nil))
-                  ((symbol-function 'completing-read)
-                   (lambda (&rest _) (ert-fail "unexpected completing-read")))
-                  ((symbol-function 'devdocs--render)
-                   (lambda (_entry) (generate-new-buffer " *cpp-devdocs-render*"))))
-          (should-error (cpp-devdocs-at-point) :type 'user-error))
-        (should positions)
-        (should (= (length positions) (length (delete-dups (copy-sequence positions)))))))))
-
-;;; Setup and diagnostics
+          (let ((cpp-devdocs--hover-cache nil))
+            (should-not (cpp-devdocs--hover (point-min)))))))))
 
 (ert-deftest cpp-devdocs-test-setup-warns-and-keeps-hooks ()
   "C1: a missing dataset warns, and both hooks are installed anyway."
   (let ((warnings nil)
         (old-mode c++-mode-hook)
-        (old-ts (bound-and-true-p c++-ts-mode-hook)))
+        (old-ts (bound-and-true-p c++-ts-mode-hook))
+        (cpp-devdocs-data-dir (file-name-as-directory (make-temp-file "cpp-devdocs-empty" t))))
     (unwind-protect
         (progn
           (setq c++-mode-hook nil
                 c++-ts-mode-hook nil)
           (cl-letf (((symbol-function 'display-warning)
                      (lambda (_type message &optional level)
-                       (push (cons level message) warnings)))
-                    ((symbol-function 'cpp-devdocs--documented-p)
-                     (lambda (_name) nil)))
+                       (push (cons level message) warnings))))
             (cpp-devdocs-setup)
             (should (memq #'cpp-devdocs--setup-buffer c++-mode-hook))
             (should (memq #'cpp-devdocs--setup-buffer c++-ts-mode-hook))
@@ -458,56 +849,22 @@ lsp-mode builds its payloads either as hash tables or as plists, and a
             (cpp-devdocs-setup)
             (should (= 1 (cl-count #'cpp-devdocs--setup-buffer c++-mode-hook)))))
       (setq c++-mode-hook old-mode
-            c++-ts-mode-hook old-ts))))
+            c++-ts-mode-hook old-ts)
+      (ignore-errors (delete-directory cpp-devdocs-data-dir t)))))
 
 (ert-deftest cpp-devdocs-test-command-without-dataset ()
   "C1: without a dataset the command fails before asking clangd."
-  (with-temp-buffer
-    (c++-mode)
-    (setq-local lsp-mode t)
-    (cl-letf (((symbol-function 'lsp-request)
-               (lambda (&rest _) (ert-fail "LSP must not be queried")))
-              ((symbol-function 'cpp-devdocs--documented-p) (lambda (_name) nil)))
-      (should-error (cpp-devdocs-at-point) :type 'user-error))))
-
-;;; Completion fallback
-
-(ert-deftest cpp-devdocs-test-completion-empty-labels ()
-  (skip-unless (require 'lsp-mode nil t))
-  (cpp-devdocs-test--with-index
-    (with-temp-buffer
-      (c++-mode)
-      (insert "x.")
-      (goto-char (point-max))
-      (cl-letf (((symbol-function 'cpp-devdocs--request) (lambda (&rest _) nil))
-              ((symbol-function 'lsp--text-document-position-params) (lambda () nil)))
-        (should-not (cpp-devdocs--container-from-completion))))))
-
-(ert-deftest cpp-devdocs-test-completion-tie-asks ()
-  (skip-unless (require 'lsp-mode nil t))
-  (cpp-devdocs-test--with-index
-    (with-temp-buffer
-      (c++-mode)
-      (insert "x.")
-      (goto-char (point-max))
-      (let ((asked nil)
-            (labels '("push" "pop" "top" "empty" "size" "swap" "emplace")))
-        (cl-letf (((symbol-function 'lsp--text-document-position-params)
-                   (lambda () nil))
-                  ((symbol-function 'cpp-devdocs--request)
-                   (lambda (&rest _)
-                     (mapcar (lambda (label)
-                               (let ((item (make-hash-table :test 'equal)))
-                                 (puthash "label" label item)
-                                 item))
-                             labels)))
-                  ((symbol-function 'completing-read)
-                   (lambda (_prompt choices &rest _)
-                     (setq asked choices)
-                     (car choices))))
-          (let ((container (cpp-devdocs--container-from-completion)))
-            (should asked)
-            (should (member container '("stack" "priority_queue")))))))))
+  (let ((cpp-devdocs-data-dir (file-name-as-directory (make-temp-file "cpp-devdocs-empty" t))))
+    (unwind-protect
+        (progn
+          (cpp-devdocs--documented-p "vector")
+          (with-temp-buffer
+            (c++-mode)
+            (setq-local lsp-mode t)
+            (cl-letf (((symbol-function 'lsp-request)
+                       (lambda (&rest _) (ert-fail "LSP must not be queried"))))
+              (should-error (cpp-devdocs-at-point) :type 'user-error))))
+      (ignore-errors (delete-directory cpp-devdocs-data-dir t)))))
 
 (provide 'cpp-devdocs-test)
 

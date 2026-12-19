@@ -99,54 +99,119 @@ first type clangd actually reports:
    `using` aliases already expanded.  The nearest declaration that C++ name
    lookup would pick is used: occurrences in closed sibling blocks, comments,
    strings and after `.`/`->`/`::` are skipped, while function parameters count
-   as visible.  Every candidate is confirmed by its own hover;
-4. **member completion matching** — only when no declaration is reachable
-   (e.g. a field declared in a header).  clangd's completion labels are
-   compared against the member lists of the installed container articles
-   (Jaccard score, threshold 0.45).  Two candidates within 0.05 of each other
-   trigger `completing-read` instead of a silent guess.
+   as visible.  Every candidate is confirmed by its own hover.  This step only
+   runs for a receiver that is a variable on its own — `obj.x.`, `a[i].` and
+   `f(x).` are not looked up by name, because the name would find an unrelated
+   variable;
+4. **the receiver's member chain** — `obj.x.` resolves through the type of
+   `obj` and the declaration of the field `x` in the definition of that class
+   when the class is defined in the same buffer.  When it is not, the question
+   stays open;
+5. **member completion matching** — only when no declaration is reachable
+   (e.g. a field of a class defined in a header).  clangd's completion labels
+   are compared against the member lists of the installed container articles
+   (Jaccard score).  Two candidates closer than 0.05 to the best score (which
+   must be above 0.45) make the command ask instead of guessing, and a
+   cancelled prompt opens nothing.
 
-Two rules keep the chain honest:
+Three rules keep the chain honest:
 
 * **A settled type is final.**  If clangd names a type, the command opens its
   article or says why it cannot (`no local DevDocs article for it`, or `… is
   not a standard library type`) — it never falls back to another container.
   A shadowed `std::vector<int> x` next to `Thing x` therefore reports `Thing`
   rather than opening `std::vector`.
-* **`std::` is checked, not assumed.**  Under `using namespace std;` clangd
-  writes `Type: \`stack<int>\`` with no namespace, so an unqualified name is
-  confirmed by hovering the type token, where clangd answers
+* **Only `std` is standard.**  A namespace clangd spells is checked by name,
+  so `my::vector` is refused instead of opening `std::vector`.  Under
+  `using namespace std;` clangd writes `Type: \`stack<int>\`` with no
+  namespace; the type is then confirmed by hovering its spelling inside the
+  declaration (`auto v = vector<int>{}` included), where clangd answers
   `provided by <stack>` for standard types.  A local `struct vector` has no
-  such mark and is refused instead of opening `std::vector`.
+  such mark and is refused.
+* **Requests are bounded.**  Each position is hovered at most once per command
+  (a nil answer is remembered too), and `cpp-devdocs-max-requests` /
+  `cpp-devdocs-time-budget` stop a lookup that cannot settle — the command
+  then reports that it gave up rather than guessing.  A failed LSP request is
+  reported as such, and `C-g` still quits.  This matters because
+  `lsp-request` is synchronous: it blocks Emacs until clangd answers or
+  `lsp-response-timeout` expires (10 s by default, unbounded if a user set it
+  to nil), so hovering every candidate declaration in a file with a hundred
+  occurrences of a name could freeze Emacs for a hundred of those timeouts.
 
 Type aliases are mapped to their article: `std::string::find` lives under
 `std::basic_string::find`, so `cpp-devdocs-aliases` handles `string`,
 `wstring`, `(u16|u32)string`, `string_view` and friends.  The alias itself is
 resolved through clangd's `(aka …)` hint and a hover on the alias name, so
-`using Q = std::stack<int>; Q x; x.` works without a prompt.
+`using Q = std::stack<int>; Q x; x.` works without a prompt.  An alias of an
+unqualified name (`using Vec = vector<int>;` under `using namespace std;`)
+stays unresolved, because clangd gives no evidence that it is standard.
+
+## The article index
+
+The package reads `<data-dir>/cpp/metadata` and `<data-dir>/cpp/index`
+itself and keeps the entries in hash tables by article name, type and member.
+Nothing walks the 6588 entries again after the index is warm, and `devdocs`'s
+own index cache is neither used nor reset.
+
+The cache is keyed by the data directory and by the modification time and
+size of those two files, so pointing `cpp-devdocs-data-dir` elsewhere or
+updating the dataset in place is picked up without restarting Emacs.  A
+missing or unreadable dataset is never cached as a failure: the reason stays
+in `cpp-devdocs--index-error` and the lookup works as soon as the files
+appear.
+
+An article only counts as a type when it has member articles, is listed in
+`cpp-devdocs-containers` or is an alias target: `std::sort` is a function, not
+a type.  `cpp-devdocs-containers` and `cpp-devdocs-aliases` are read at lookup
+time, so changing them affects an already warm index.
+
+## Measurements
+
+Same machine (Apple clangd 21.0.0, Emacs 31.1), same installed dataset
+(`~/.emacs.d/devdocs`, 6588 articles), `b06ca91` vs this version:
+
+| what | before | after |
+| --- | --- | --- |
+| first lookup (index loaded) | 12.5 ms | 14.9 ms |
+| repeated `documented-p`, 100 calls | 0.00 ms each | 0.04 ms each |
+| `entry` lookup, 100 calls | 1.00 ms each (walks all entries) | 0.04 ms each (hash) |
+| completion scoring, 7 labels | 7.81 ms, 1 index read | 0.79 ms, 0 reads |
+| completion with empty labels | 0.44 ms, 0 reads | 1.12 ms, 0 reads |
+| requests: `const std::vector<int> x{}; x.` | 3 (position asked twice) | 2 |
+| requests: `void f(const std::vector<int>& x) { x. }` | 3 | 2 |
+| requests: `my::vector x; x.` | 3 (wrong article) | 2 (refused) |
+| requests: 100 `x;` before `x.`, no hover answers | 102 | 10 (limit) |
+
+Request counts come from an `lsp-request` stand-in; the millisecond columns are
+wall clock in `emacs --batch` (the first `c++-mode` call in a process adds
+about 180 ms once, and is excluded from the averages above).
 
 ## Limitations
 
 * Only types with a local article resolve.  Anything else (your own classes,
   `std::vector<bool>::reference`, …) ends in a `user-error` that names the
   type; `M-x devdocs-lookup` remains the manual fallback.
-* A compound receiver (`foo().`, `a[i].`) has no declaration to hover and no
-  AST at the dot, so the command refuses instead of guessing.  Typing one
+* A compound receiver resolves through the member chain only when the class
+  definition is in the same buffer; otherwise `foo().` and `a[i].` end in a
+  refusal or in the completion prompt instead of a guess.  Typing one more
   character (`foo().p`) makes hover work again.
 * A pointer member access only resolves through `->`; `p.` on a pointer is
   rejected rather than treated as the pointee (clangd would not compile it
   either).
 * `std::vector<int>::iterator` and other member types are not the container:
   they are skipped instead of being reported as `vector`.
-* `cpp-devdocs-containers` only matters for step 4; hover answers are accepted
-  for any documented type, whether or not it is listed there.
-* C++ only, and the buffer must have a live clangd workspace.  A failed LSP
-  request is reported as such instead of looking like an unknown type.
+* An alias of an unqualified type name is not confirmed as standard (see
+  above); qualify the alias target with `std::`.
+* `cpp-devdocs-containers` only matters for the completion step; hover answers
+  are accepted for any documented type, whether or not it is listed there.
+* C++ only, and the buffer must have a live clangd workspace.
 
 ## Tests
 
-Unit tests need neither clangd nor the dataset: they run the parsing and the
-whole resolution chain against recorded clangd payloads and a fake index.
+Unit tests need neither clangd nor an installed dataset: they build a small
+dataset in a temporary directory, feed recorded clangd payloads through an
+`lsp-request` stand-in and check the whole resolution chain, the request
+counts and the index cache (53 tests, about 2.5 s).
 
 ```sh
 emacs --batch -Q -L . -L test \
@@ -154,9 +219,14 @@ emacs --batch -Q -L . -L test \
   -l ert -l cpp-devdocs-test -f ert-run-tests-batch-and-exit
 ```
 
+They also pass with an empty data directory (`(setq devdocs-data-dir "/tmp")`),
+because nothing in them depends on the installed dataset or on the order in
+which `devdocs` is loaded.  The `devdocs` package itself must be installed,
+as it is a declared dependency.
+
 `test/cpp-devdocs-integration-test.el` drives a real clangd over temporary
-projects (one startup per case, about 15 seconds for the 17 cases).  It is
-opt-in:
+projects (one startup per case, about 15 seconds for the 21 cases) and waits
+for clangd to answer instead of sleeping.  It is opt-in:
 
 ```sh
 CPP_DEVDOCS_INTEGRATION=1 emacs --batch -Q -L . -L test \
@@ -175,8 +245,10 @@ it in the same `--eval`, e.g.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `cpp-devdocs-data-dir` | `nil` | DevDocs data directory to use; `nil` keeps `devdocs-data-dir` |
-| `cpp-devdocs-containers` | 30 names | candidates for step 4 only |
+| `cpp-devdocs-containers` | 30 names | candidates for the completion step only |
 | `cpp-devdocs-aliases` | 8 aliases | type name → article name |
+| `cpp-devdocs-max-requests` | 10 | LSP requests one lookup may send |
+| `cpp-devdocs-time-budget` | 2.0 | seconds one lookup may spend waiting for clangd |
 
 ## License
 

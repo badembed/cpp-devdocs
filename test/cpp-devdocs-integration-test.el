@@ -27,6 +27,7 @@
 (declare-function lsp-workspaces "lsp-mode" ())
 (declare-function lsp-workspace-shutdown "lsp-mode" (&optional restart))
 (declare-function lsp--workspace-status "lsp-mode" (workspace))
+(declare-function lsp--workspace-server-id "lsp-mode" (workspace))
 (declare-function lsp--text-document-identifier "lsp-mode" ())
 (declare-function devdocs--doc-metadata "devdocs" (slug))
 
@@ -50,27 +51,39 @@ a file with an unfinished member access."
          (cpp-devdocs--request "textDocument/documentSymbol"
                                (list :textDocument (lsp--text-document-identifier))))))
 
-(defun cpp-devdocs-integration--wait-ready (timeout)
-  "Wait until clangd answers for the current buffer, at most TIMEOUT seconds."
+(defun cpp-devdocs-integration--wait-ready (timeout test)
+  "Wait until clangd answers for the current buffer, at most TIMEOUT seconds.
+Signal an error naming TEST and the LSP state when it never does."
   (let ((deadline (+ (float-time) timeout))
         (ready nil))
     (while (and (not ready) (< (float-time) deadline))
       (setq ready (cpp-devdocs-integration--ready-p))
       (unless ready (accept-process-output nil 0.2)))
     (unless ready
-      (error "clangd did not answer within %s seconds" timeout))))
+      (error "clangd did not answer within %s seconds in %s (workspaces: %S, error: %S)"
+             timeout test
+             (mapcar (lambda (workspace)
+                       (list (lsp--workspace-server-id workspace)
+                             (lsp--workspace-status workspace)))
+                     (lsp-workspaces))
+             cpp-devdocs--lsp-error))))
 
-(defun cpp-devdocs-integration--lookup (source search word)
+(defun cpp-devdocs-integration--lookup (source search word test)
   "Open SOURCE in a temp project, wait for clangd and run `cpp-devdocs-at-point'.
 Move point to the end of SEARCH, or to the start of WORD inside the match.
-Return the opened article name, or the error string when the command
-reported one.  An unexpected prompt is an error too."
+Return a plist with `:name' of the article opened, `:error' when the command
+reported one, `:prompts' as the candidate lists it asked the user to choose
+from and `:requests' as the number of LSP requests it sent.  TEST names the
+caller for timeout messages."
   (let* ((dir (file-name-as-directory (make-temp-file "cpp-devdocs-it" t)))
          (file (expand-file-name "a.cpp" dir))
          (default-directory dir)
          (lsp-auto-guess-root t)
          (lsp-restart 'ignore)
          (lsp-enable-snippet nil)
+         (prompts nil)
+         (requests 0)
+         (outcome nil)
          buffer)
     (unwind-protect
         (progn
@@ -79,40 +92,62 @@ reported one.  An unexpected prompt is an error too."
           (with-current-buffer buffer
             (c++-mode)
             (lsp)
-            (cpp-devdocs-integration--wait-ready 60)
+            (cpp-devdocs-integration--wait-ready 60 test)
             (goto-char (point-min))
             (search-forward search)
             (goto-char (if word (progn (search-backward word) (match-beginning 0))
                          (match-end 0)))
-            (cl-letf (((symbol-function 'completing-read)
-                       (lambda (&rest _)
-                         (error "the command prompted instead of resolving the type"))))
+            (cl-letf (((symbol-function 'lsp-request)
+                       (let ((original (symbol-function 'lsp-request)))
+                         (lambda (&rest args)
+                           (setq requests (1+ requests))
+                           (apply original args))))
+                      ((symbol-function 'completing-read)
+                       (lambda (_prompt choices &rest _)
+                         (push choices prompts)
+                         (car choices))))
               (condition-case e
-                  (let ((result (save-window-excursion (cpp-devdocs-at-point))))
-                    (alist-get 'name result))
-                (error (error-message-string e))))))
+                  (setq outcome
+                        (list :name (alist-get 'name (save-window-excursion (cpp-devdocs-at-point)))))
+                (error (setq outcome (list :error (error-message-string e))))))))
       (when (buffer-live-p buffer)
         (with-current-buffer buffer
           (ignore-errors (lsp-workspace-shutdown)))
         (let ((kill-buffer-query-functions nil))
           (kill-buffer buffer)))
-      (ignore-errors (delete-directory dir t)))))
+      (when (file-directory-p dir)
+        (ignore-errors (delete-directory dir t))))
+    (append outcome (list :prompts (nreverse prompts) :requests requests))))
 
 (defmacro cpp-devdocs-integration--test (name source search word expected)
-  "Define an integration test NAME checking EXPECTED for SOURCE."
+  "Define an integration test NAME checking EXPECTED for SOURCE.
+An unexpected prompt fails the test with the candidates it offered."
   `(ert-deftest ,name ()
      (skip-unless (cpp-devdocs-integration--available-p))
-     (should (equal (cpp-devdocs-integration--lookup ,source ,search ,word)
-                    ,expected))))
+     (let ((result (cpp-devdocs-integration--lookup ,source ,search ,word ',name)))
+       (when (plist-get result :prompts)
+         (ert-fail (format "the command prompted instead of resolving the type: %S"
+                           (plist-get result :prompts))))
+       (should (equal (plist-get result :name) ,expected)))))
 
 (defmacro cpp-devdocs-integration--test-error (name source search word pattern)
   "Define an integration test NAME expecting an error matching PATTERN."
   `(ert-deftest ,name ()
      (skip-unless (cpp-devdocs-integration--available-p))
-     (let ((result (cpp-devdocs-integration--lookup ,source ,search ,word)))
-       (should (stringp result))
-       (should (string-match-p ,pattern result))
-       (should-not (string-prefix-p "std::" result)))))
+     (let ((result (cpp-devdocs-integration--lookup ,source ,search ,word ',name)))
+       (when (plist-get result :prompts)
+         (ert-fail (format "the command prompted instead of reporting: %S"
+                           (plist-get result :prompts))))
+       (should (stringp (plist-get result :error)))
+       (should (string-match-p ,pattern (plist-get result :error)))
+       (should-not (plist-get result :name)))))
+
+(defmacro cpp-devdocs-integration--test-prompt (name source search word candidates)
+  "Define an integration test NAME expecting a prompt offering CANDIDATES."
+  `(ert-deftest ,name ()
+     (skip-unless (cpp-devdocs-integration--available-p))
+     (let ((result (cpp-devdocs-integration--lookup ,source ,search ,word ',name)))
+       (should (equal (plist-get result :prompts) (list ,candidates))))))
 
 ;;;; Bare dot: the type comes from the receiver's declaration
 
@@ -157,9 +192,26 @@ reported one.  An unexpected prompt is an error too."
  "x." nil "std::vector")
 
 (cpp-devdocs-integration--test
+ cpp-devdocs-it-auto-short-name
+ "#include <vector>\nusing namespace std;\nvoid f()\n{\n  auto v = vector<int>{};\n  v.\n}\n"
+ "v." nil "std::vector")
+
+(cpp-devdocs-integration--test
  cpp-devdocs-it-mutex-bare-dot
  "#include <mutex>\nvoid f()\n{\n  std::mutex mu;\n  mu.\n}\n"
  "mu." nil "std::mutex")
+
+;;;; Receivers that are not a variable on their own
+
+(cpp-devdocs-integration--test
+ cpp-devdocs-it-field-receiver
+ "#include <stack>\n#include <vector>\nstruct S { std::stack<int> x; };\nvoid f()\n{\n  std::vector<int> x;\n  S obj;\n  obj.x.\n}\n"
+ "obj.x." nil "std::stack")
+
+(cpp-devdocs-integration--test
+ cpp-devdocs-it-unfinished-access-in-arguments
+ "#include <stack>\n#include <vector>\nvoid g(std::stack<int> s, std::vector<int> x)\n{\n  s.push(x.\n}\n"
+ "x." nil "std::vector")
 
 ;;;; Scoping and non-standard types
 
@@ -183,6 +235,11 @@ reported one.  An unexpected prompt is an error too."
  "#include <vector>\nstruct vector { void emit(); };\nvoid f()\n{\n  vector x;\n  x.emit();\n}\n"
  "x.emit" "emit" "not a standard library type")
 
+(cpp-devdocs-integration--test-error
+ cpp-devdocs-it-foreign-namespace
+ "#include <vector>\nnamespace my { struct vector { void emit(); }; }\nvoid f()\n{\n  my::vector x;\n  x.\n}\n"
+ "x." nil "not a standard library type")
+
 ;;;; Member names
 
 (cpp-devdocs-integration--test
@@ -204,6 +261,17 @@ reported one.  An unexpected prompt is an error too."
  cpp-devdocs-it-call-result
  "#include <vector>\n#include <stack>\nstd::stack<int> foo();\nvoid f()\n{\n  foo().\n}\n"
  "foo()." nil "no documented standard type")
+
+;;;; Request economy with a real server
+
+(ert-deftest cpp-devdocs-it-request-count ()
+  "A bare dot settles with a handful of requests against a real clangd."
+  (skip-unless (cpp-devdocs-integration--available-p))
+  (let ((result (cpp-devdocs-integration--lookup
+                 "#include <vector>\nvoid f(const std::vector<int>& x)\n{\n  x.\n}\n"
+                 "x." nil 'cpp-devdocs-it-request-count)))
+    (should (equal (plist-get result :name) "std::vector"))
+    (should (<= (plist-get result :requests) 4))))
 
 (provide 'cpp-devdocs-integration-test)
 

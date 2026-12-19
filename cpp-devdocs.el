@@ -1,7 +1,7 @@
 ;;; cpp-devdocs.el --- clangd-aware C++ DevDocs lookup -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026 Alex Antonov
-;; Version: 0.2.0
+;; Version: 0.3.0
 ;; Package-Requires: ((emacs "29.1") (devdocs "0.1") (lsp-mode "8.0"))
 ;; Keywords: c, languages, tools
 ;; License: GPL-3.0-or-later
@@ -28,6 +28,11 @@
 ;;      installed container articles and asks the user when two candidates
 ;;      are equally close.
 ;;
+;; The command is bounded: `cpp-devdocs-max-requests' and
+;; `cpp-devdocs-time-budget' stop a lookup that would otherwise keep Emacs
+;; blocked in synchronous LSP requests, and a position is asked at most once
+;; per command.
+;;
 ;; See `cpp-devdocs-setup' for the entry point and README.md for the
 ;; prerequisites (clangd, lsp-mode, the devdocs package and its C++ dataset).
 
@@ -38,9 +43,8 @@
 (require 'subr-x)
 
 (defvar devdocs-data-dir)
+(defvar devdocs--data-format-version)
 
-(declare-function devdocs--doc-metadata "devdocs" (slug))
-(declare-function devdocs--index "devdocs" (doc kind))
 (declare-function devdocs--render "devdocs" (entry))
 (declare-function devdocs-goto-target "devdocs" ())
 (declare-function lsp-get "lsp-protocol" (from key))
@@ -86,59 +90,162 @@ Only the article name differs; the type keeps its own name in messages."
 `cpp-devdocs-setup' copies it into `devdocs-data-dir'."
   :type '(choice (const :tag "Use the devdocs default" nil) directory))
 
+(defcustom cpp-devdocs-max-requests 10
+  "Maximum number of LSP requests one lookup may send.
+A lookup asks clangd about the member, the receiver, the receiver's
+declaration and the type that declaration was written with; needing more
+than that means the answer is not going to settle, and each request blocks
+Emacs until clangd answers."
+  :type 'integer)
+
+(defcustom cpp-devdocs-time-budget 2.0
+  "Seconds one lookup may spend waiting for clangd.
+Synchronous LSP requests block Emacs, so the command stops asking once this
+much time has passed and reports that it gave up."
+  :type 'number)
+
 ;;;; The DevDocs index
 
-(defvar cpp-devdocs--documented-cache nil
-  "Cons of the DevDocs data directory and a hash table of documented type names.
-A failed read of the index is never cached.")
+(defvar cpp-devdocs--index nil
+  "Cached C++ DevDocs index, or nil.
+A plist with `:dir', `:stamp', `:names' (article name to entry), `:members'
+\(container to member names) and `:types' (names that have member articles).")
 
 (defvar cpp-devdocs--index-error nil
   "Reason the C++ DevDocs index could not be read, or nil.")
 
-(defun cpp-devdocs--index-entries ()
-  "Return the entries of the local C++ DevDocs index, or nil.
-On failure `cpp-devdocs--index-error' holds the reason."
-  (setq cpp-devdocs--index-error nil)
-  (if (not (require 'devdocs nil t))
-      (setq cpp-devdocs--index-error "the `devdocs' package is not installed")
-    (condition-case err
-        (let ((doc (devdocs--doc-metadata "cpp")))
-          (when doc (append (devdocs--index doc 'entries) nil)))
-      (error
-       (setq cpp-devdocs--index-error (error-message-string err))
-       nil))))
+(defun cpp-devdocs--data-dir ()
+  "Return the directory the DevDocs data is read from, or nil."
+  (let ((dir (or cpp-devdocs-data-dir (and (boundp 'devdocs-data-dir) devdocs-data-dir))))
+    (and (stringp dir)
+         (not (string-empty-p dir))
+         (file-name-as-directory (expand-file-name dir)))))
 
-(defun cpp-devdocs--documented-table ()
-  "Return a table of the type names the local C++ DevDocs index documents."
-  (let ((dir (or cpp-devdocs-data-dir
-                 (and (boundp 'devdocs-data-dir) devdocs-data-dir)
-                 "")))
-    (if (and cpp-devdocs--documented-cache
-             (equal (car cpp-devdocs--documented-cache) dir))
-        (cdr cpp-devdocs--documented-cache)
-      (let ((entries (cpp-devdocs--index-entries))
-            (table (make-hash-table :test 'equal)))
-        (dolist (entry entries)
-          (let ((name (alist-get 'name entry)))
-            (when (string-match "\\`std::\\([[:alnum:]_]+\\)\\'" name)
-              (puthash (match-string 1 name) t table))))
-        (when entries
-          (setq cpp-devdocs--documented-cache (cons dir table)))
-        table))))
+(defun cpp-devdocs--file-stamp (file)
+  "Return a value that changes when FILE changes, or nil when it is missing."
+  (let ((attributes (file-attributes file)))
+    (and attributes
+         (list (file-attribute-modification-time attributes)
+               (file-attribute-size attributes)))))
 
-(defun cpp-devdocs--documented-p (name)
-  "Return non-nil when the local C++ index has an article for `std::NAME'."
-  (let ((table (cpp-devdocs--documented-table))
-        (alias (cdr (assoc name cpp-devdocs-aliases))))
-    (or (gethash name table)
-        (and alias (gethash alias table) t))))
+(defun cpp-devdocs--dataset-stamp (dir)
+  "Return the stamp of the C++ dataset in DIR, or nil when it is incomplete."
+  (let ((metadata (and dir (cpp-devdocs--file-stamp (expand-file-name "cpp/metadata" dir))))
+        (index (and dir (cpp-devdocs--file-stamp (expand-file-name "cpp/index" dir)))))
+    (and metadata index (cons metadata index))))
+
+(defun cpp-devdocs--read-data (file)
+  "Read and return the single Lisp object stored in FILE."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (goto-char (point-min))
+    (read (current-buffer))))
+
+(defun cpp-devdocs--index-from-data (doc index)
+  "Build the index plist from DOC metadata and the parsed INDEX alist.
+Article names are kept in a hash table, so a later lookup does not walk the
+6588 entries of the C++ dataset again."
+  (let ((names (make-hash-table :test 'equal))
+        (members (make-hash-table :test 'equal))
+        (types (make-hash-table :test 'equal)))
+    (dolist (entry (append (alist-get 'entries index) nil))
+      (let ((name (alist-get 'name entry)))
+        (when (and name (not (gethash name names)))
+          ;; `devdocs--render' needs the document metadata in the entry.
+          (puthash name (cons (cons 'doc doc) entry) names))))
+    (maphash (lambda (name _entry)
+               (when (string-match "\\`std::\\([[:alnum:]_]+\\)::\\(.+\\)\\'" name)
+                 (let ((container (match-string 1 name)))
+                   (puthash container
+                            (cons (match-string 2 name) (gethash container members))
+                            members))))
+             names)
+    (maphash (lambda (container _members)
+               (when (gethash (concat "std::" container) names)
+                 (puthash container t types)))
+             members)
+    (list :names names :members members :types types)))
+
+(defun cpp-devdocs--load-index (dir)
+  "Read the C++ DevDocs dataset in DIR and return the index plist.
+Signals `user-error' with the original reason when the dataset is missing,
+incomplete, of another format or unreadable."
+  (let* ((metadata-file (expand-file-name "cpp/metadata" dir))
+         (index-file (expand-file-name "cpp/index" dir))
+         (format-version (if (boundp 'devdocs--data-format-version)
+                             devdocs--data-format-version
+                           1)))
+    (cond
+     ((not (file-exists-p metadata-file))
+      (user-error "No C++ DevDocs dataset in %s; run M-x devdocs-install RET cpp" dir))
+     ((not (file-exists-p index-file))
+      (user-error "The C++ DevDocs dataset in %s is incomplete: run M-x devdocs-update-all"
+                  dir)))
+    (let* ((metadata (condition-case err
+                         (cpp-devdocs--read-data metadata-file)
+                       (error (user-error "Cannot read %s: %s"
+                                          metadata-file (error-message-string err)))))
+           (index (condition-case err
+                      (cpp-devdocs--read-data index-file)
+                    (error (user-error "Cannot read %s: %s"
+                                       index-file (error-message-string err))))))
+      (unless (and (consp metadata) (eql (car metadata) format-version))
+        (user-error "The C++ DevDocs dataset in %s has format version %S, expected %S; run M-x devdocs-update-all"
+                    dir (car metadata) format-version))
+      (cpp-devdocs--index-from-data (cdr metadata) index))))
+
+(defun cpp-devdocs--index ()
+  "Return the C++ DevDocs index, reading it again when the dataset changes.
+The cache is keyed by the data directory and by the modification time and
+size of `cpp/metadata' and `cpp/index', so updating the dataset in place or
+pointing `cpp-devdocs-data-dir' elsewhere is picked up without restarting
+Emacs.  A failed read is never cached; the reason stays in
+`cpp-devdocs--index-error'."
+  (let* ((dir (cpp-devdocs--data-dir))
+         (stamp (cpp-devdocs--dataset-stamp dir))
+         (cached cpp-devdocs--index))
+    (if (and cached
+             (equal (plist-get cached :dir) dir)
+             (equal (plist-get cached :stamp) stamp))
+        cached
+      (setq cpp-devdocs--index-error nil)
+      (let ((index (if (null dir)
+                       (progn (setq cpp-devdocs--index-error
+                                    "`devdocs-data-dir' is not set")
+                              nil)
+                     (condition-case err
+                         (let ((loaded (cpp-devdocs--load-index dir)))
+                           (plist-put (plist-put loaded :dir dir) :stamp stamp))
+                       (user-error
+                        (setq cpp-devdocs--index-error (error-message-string err))
+                        nil)))))
+        (when index
+          (setq cpp-devdocs--index index))
+        index))))
+
+(defun cpp-devdocs--documented-p (name &optional seen)
+  "Return non-nil when the local C++ index has a type article for `std::NAME'.
+An article whose name only matches a function (`std::sort') is not a type: a
+type is recognised by its member articles, by an alias in
+`cpp-devdocs-aliases' or by being listed in `cpp-devdocs-containers'."
+  (let ((index (cpp-devdocs--index)))
+    (when (and index name)
+      (cond
+       ((gethash name (plist-get index :types)) t)
+       ((and (gethash (concat "std::" name) (plist-get index :names))
+             (member name cpp-devdocs-containers))
+        t)
+       (t (let ((alias (cdr (assoc name cpp-devdocs-aliases))))
+            (and alias
+                 (not (member name seen))
+                 (cpp-devdocs--documented-p alias (cons name seen)))))))))
 
 (defun cpp-devdocs--entry (name &optional seen)
-  "Return the installed C++ DevDocs entry named NAME.
-Type aliases such as `std::string' resolve to their canonical article;
-SEEN guards against alias cycles in a user's configuration."
-  (let ((entries (cpp-devdocs--index-entries)))
-    (or (seq-find (lambda (entry) (equal (alist-get 'name entry) name)) entries)
+  "Return the DevDocs entry named NAME, or nil.
+Type aliases such as `std::string' resolve to their canonical article; SEEN
+guards against alias cycles in a user's configuration."
+  (let ((index (cpp-devdocs--index)))
+    (or (and index (gethash name (plist-get index :names)))
         (when (and (string-match "\\`std::\\([[:alnum:]_]+\\)\\(::\\(.+\\)\\)?\\'" name)
                    (not (member name seen)))
           (let ((alias (cdr (assoc (match-string 1 name) cpp-devdocs-aliases)))
@@ -155,22 +262,61 @@ SEEN guards against alias cycles in a user's configuration."
 While it is set no further request is sent: a dead or slow server would only
 repeat the same failure.  It is let-bound by `cpp-devdocs-at-point'.")
 
+(defvar cpp-devdocs--request-count 0
+  "Number of LSP requests sent during the current command.")
+
+(defvar cpp-devdocs--request-limit nil
+  "Maximum number of LSP requests for the current command, or nil for no limit.")
+
+(defvar cpp-devdocs--deadline nil
+  "Time by which the current command should have its answer, or nil.")
+
+(defvar cpp-devdocs--budget-exceeded nil
+  "Non-nil when the current command stopped asking clangd early.
+Set when `cpp-devdocs--request-limit' or `cpp-devdocs--deadline' is reached;
+the command then reports that it gave up instead of guessing a type.")
+
+(defvar cpp-devdocs--hover-cache nil
+  "Hash table of hover answers of the current command, or nil.
+Keyed by buffer position and including the positions that answer nothing, so
+a position is asked at most once per command.  It is let-bound by
+`cpp-devdocs-at-point', which is also why an answer never outlives a command
+that changed the buffer.")
+
+(defun cpp-devdocs--request-allowed-p ()
+  "Return non-nil when the current command may send another LSP request."
+  (and (or (null cpp-devdocs--request-limit)
+           (< cpp-devdocs--request-count cpp-devdocs--request-limit))
+       (or (null cpp-devdocs--deadline)
+           (< (float-time) cpp-devdocs--deadline))))
+
 (defun cpp-devdocs--request (method params)
-  "Send an LSP request METHOD with PARAMS.
-Return the result, or nil when the request failed; the message is kept in
-`cpp-devdocs--lsp-error' so a failure is not mistaken for an empty answer.
-`C-g' still quits."
-  (unless cpp-devdocs--lsp-error
+  "Send an LSP request METHOD with PARAMS, within the command's budget.
+Return the result, or nil.  A failed request records its message in
+`cpp-devdocs--lsp-error'; running out of requests or time records
+`cpp-devdocs--budget-exceeded'.  Neither is retried.  `C-g' still quits.
+
+`lsp-request' is synchronous: it blocks Emacs until the server answers or
+`lsp-response-timeout' expires (ten seconds by default, or forever when a
+user set it to nil).  A lookup that hovered every candidate declaration in a
+file with a hundred occurrences of the name therefore froze Emacs for up to a
+hundred of those timeouts; the request and time budgets are what bound it."
+  (cond
+   (cpp-devdocs--lsp-error nil)
+   (cpp-devdocs--budget-exceeded nil)
+   ((not (cpp-devdocs--request-allowed-p))
+    (setq cpp-devdocs--budget-exceeded t)
+    nil)
+   (t
+    (setq cpp-devdocs--request-count (1+ cpp-devdocs--request-count))
     (condition-case err
         (lsp-request method params)
       (error
        (setq cpp-devdocs--lsp-error (error-message-string err))
-       nil))))
+       nil)))))
 
-(defun cpp-devdocs--hover (position)
-  "Return clangd's hover text at POSITION, or nil when there is none.
-Both lsp-mode payload representations are handled: a plain string, and a
-`MarkupContent' object whose `value' holds the text."
+(defun cpp-devdocs--hover-uncached (position)
+  "Ask clangd for the hover text at POSITION."
   (save-excursion
     (goto-char position)
     (when-let* ((answer (cpp-devdocs--request "textDocument/hover"
@@ -178,6 +324,20 @@ Both lsp-mode payload representations are handled: a plain string, and a
                 (contents (lsp-get answer :contents)))
       (cond ((stringp contents) contents)
             (contents (lsp-get contents :value))))))
+
+(defun cpp-devdocs--hover (position)
+  "Return clangd's hover text at POSITION, or nil when there is none.
+Both LSP payload representations are handled: a plain string, and a
+`MarkupContent' object whose `value' holds the text.  Within one command a
+position is asked once, including the positions that answer nothing."
+  (let ((cache (or cpp-devdocs--hover-cache
+                   (setq cpp-devdocs--hover-cache (make-hash-table :test 'eql)))))
+    (let ((cached (gethash position cache 'cpp-devdocs--unknown)))
+      (if (not (eq cached 'cpp-devdocs--unknown))
+          cached
+        (let ((text (cpp-devdocs--hover-uncached position)))
+          (puthash position text cache)
+          text)))))
 
 ;;;; Reading hover text
 
@@ -262,11 +422,13 @@ returned as (TEXT . TEXT)."
              (and ok (zerop depth))))))
 
 (defun cpp-devdocs--type-token (text operator)
-  "Return (NAME . QUALIFIED) for the core type TEXT, or nil.
-OPERATOR is the access operator in use (`.' or `->'), which decides whether a
-pointer is expected.  Class members, arrays and unnamed types are rejected
-rather than mistaken for the outer type.  A `*' inside template arguments
-\(`priority_queue<Node *>') is not a pointer to the container."
+  "Return (NAME . NAMESPACE) for the core type TEXT, or nil.
+NAMESPACE is the namespace clangd wrote with the name, a string, or nil for
+an unqualified name.  OPERATOR is the access operator in use (`.' or `->'),
+which decides whether a pointer is expected.  Class members, arrays and
+unnamed types are rejected rather than mistaken for the outer type.  A `*'
+inside template arguments (`priority_queue<Node *>') is not a pointer to the
+container."
   (let ((s (string-trim (or text ""))))
     (when (equal operator "->")
       (while (string-match "[ \t]*\\*[ \t]*\\'" s)
@@ -281,13 +443,14 @@ rather than mistaken for the outer type.  A `*' inside template arguments
                   (concat "\\`\\(?:\\([A-Za-z_][A-Za-z0-9_]*\\)::\\)?"
                           "\\([A-Za-z_][A-Za-z0-9_]*\\)\\'")
                   head))
-        (cons (match-string 2 head) (and (match-string 1 head) t))))))
+        (cons (match-string 2 head) (match-string 1 head))))))
 
 (defun cpp-devdocs--parse-type (text operator)
   "Parse clangd type TEXT into a description, or nil.
-The result is a plist: `:name' is the type name, `:qualified' says the name
-was written `std::X', `:raw-head' is the name as written before any `(aka …)'
-and `:aka' says an alias was expanded.  OPERATOR is passed to
+The result is a plist: `:name' is the type name, `:namespace' the namespace
+clangd wrote with it (nil when the name is unqualified), `:qualified' says
+that namespace is `std', `:raw-head' is the name as written before any
+`(aka …)' and `:aka' says an alias was expanded.  OPERATOR is passed to
 `cpp-devdocs--type-token'."
   (let* ((parts (cpp-devdocs--type-aka text))
          (raw (cpp-devdocs--trim-type (car parts)))
@@ -296,26 +459,38 @@ and `:aka' says an alias was expanded.  OPERATOR is passed to
          (raw-token (cpp-devdocs--type-token raw operator)))
     (when canonical-token
       (list :name (car canonical-token)
-            :qualified (and (cdr canonical-token) t)
+            :namespace (cdr canonical-token)
+            :qualified (equal (cdr canonical-token) "std")
             :raw-head (or (and raw-token (car raw-token)) (car canonical-token))
             :aka (not (equal raw canonical))))))
 
-(defun cpp-devdocs--hover-type (hover operator)
+(defun cpp-devdocs--hover-type (hover operator &optional position)
   "Return the type described by a variable, field or parameter HOVER.
 Such a hover carries the declared type on its `Type:' line; its `// In …'
-line names the enclosing function, so it is never used as a type."
+line names the enclosing function, so it is never used as a type.  POSITION
+is where the declaration stands, kept as `:at' for
+`cpp-devdocs--std-type-p'."
   (when hover
     (let ((header (cpp-devdocs--hover-header hover)))
       (when (and header (memq (car header) cpp-devdocs--variable-kinds))
-        (when-let* ((line (cpp-devdocs--hover-type-line hover)))
-          (cpp-devdocs--parse-type line operator))))))
+        (when-let* ((line (cpp-devdocs--hover-type-line hover))
+                    (type (cpp-devdocs--parse-type line operator)))
+          (if position (plist-put type :at position) type))))))
+
+(defun cpp-devdocs--hover-namespace (hover token)
+  "Return the namespace of a type hover, or nil.
+TOKEN is the `cpp-devdocs--type-token' of the type name when the name itself
+carries a namespace; otherwise clangd's `// In namespace X' line is used."
+  (or (cdr token)
+      (and (string-match "^// In namespace \\(.+\\)$" hover)
+           (string-trim (match-string 1 hover)))))
 
 (defun cpp-devdocs--hover-owner (hover)
-  "Return the class a method or type HOVER belongs to, or nil.
-A class hover names the class in its header, a method hover in its `// In …'
-line, and a type alias in its `Type:' line.  clangd marks standard library
-types with `provided by <header>'; that mark, or an explicit `std::', is what
-separates them from a user type that shares a standard name."
+  "Return a description of the class a method or type HOVER belongs to.
+The plist has `:name', `:namespace' and `:qualified'.  clangd marks standard
+library types with `provided by <header>' and names the namespace in its
+`// In …' line, which is what separates them from a user type that shares a
+standard name."
   (when hover
     (let ((header (cpp-devdocs--hover-header hover))
           (std (string-match-p "provided by `<" hover)))
@@ -324,16 +499,21 @@ separates them from a user type that shares a standard name."
           ('instance-method
            (when (string-match "^// In \\(.+\\)$" hover)
              (when-let* ((token (cpp-devdocs--type-token (match-string 1 hover) nil)))
-               (list :name (car token)
-                     :qualified (and (or std (cdr token)) t)))))
+               (let ((namespace (cpp-devdocs--hover-namespace hover token)))
+                 (list :name (car token)
+                       :namespace namespace
+                       :qualified (and (or std (equal namespace "std")) t))))))
           ((or 'class 'struct)
            (when-let* ((token (cpp-devdocs--type-token (cdr header) nil)))
-             (list :name (car token)
-                   :qualified (and (or std (cdr token)) t))))
+             (let ((namespace (cpp-devdocs--hover-namespace hover token)))
+               (list :name (car token)
+                     :namespace namespace
+                     :qualified (and (or std (equal namespace "std")) t)))))
           ('type-alias
            (when-let* ((line (cpp-devdocs--hover-type-line hover))
                        (type (cpp-devdocs--parse-type line nil)))
              (list :name (plist-get type :name)
+                   :namespace (plist-get type :namespace)
                    :qualified (plist-get type :qualified)))))))))
 
 ;;;; Position analysis
@@ -378,6 +558,111 @@ separates them from a user type that shares a standard name."
       (when-let* ((bounds (bounds-of-thing-at-point 'symbol)))
         (buffer-substring-no-properties (car bounds) (cdr bounds))))))
 
+(defun cpp-devdocs--plain-receiver-p (position)
+  "Return non-nil when the receiver at POSITION is a variable on its own.
+`obj.x.', `a[i].', `f(x).' and `p->x.' name a field, an element or a call
+result: searching the buffer for that identifier would find an unrelated
+variable, so they are not resolved through a declaration."
+  (when position
+    (save-excursion
+      (goto-char position)
+      (when-let* ((bounds (bounds-of-thing-at-point 'symbol)))
+        (let ((before (progn (goto-char (car bounds))
+                             (skip-chars-backward " \t")
+                             (char-before)))
+              (after (progn (goto-char (cdr bounds))
+                            (skip-chars-forward " \t")
+                            (if (looking-at "->") ?. (char-after)))))
+          (and (eq after ?.)
+               (not (memq before '(?. ?> ?: ?\] ?\))))))))))
+
+(defun cpp-devdocs--innermost-block (position)
+  "Return the innermost enclosing open paren at POSITION, or nil."
+  (car (last (cpp-devdocs--block-chain position))))
+
+(defun cpp-devdocs--receiver-chain (position)
+  "Return the identifiers of the receiver ending at POSITION, outermost first.
+Positions come along as (NAME . POS) pairs, so `obj.x' gives two entries.
+The walk stops at the first name that is not reached through `.` or `->'."
+  (let ((chain nil)
+        (pos position))
+    (while pos
+      (let* ((bounds (save-excursion
+                       (goto-char pos)
+                       (bounds-of-thing-at-point 'symbol)))
+             (start (and bounds (car bounds)))
+             (name (and bounds (buffer-substring-no-properties (car bounds) (cdr bounds)))))
+        (if (null name)
+            (setq pos nil)
+          (push (cons name pos) chain)
+          (setq pos (cpp-devdocs--receiver-before
+                     start (cpp-devdocs--access-operator-before start))))))
+    chain))
+
+(defun cpp-devdocs--class-body (class)
+  "Return the (OPEN . CLOSE) positions of the body of CLASS in this buffer.
+A class defined in another file leaves this nil."
+  (when class
+    (save-excursion
+      (goto-char (point-min))
+      (let (body)
+        (while (and (not body)
+                    (re-search-forward
+                     (concat "\\_<\\(?:struct\\|class\\)[ \t\n]+"
+                             (regexp-quote class) "\\_>")
+                     nil t))
+          (let ((done nil))
+            (while (and (not done) (not (eobp)))
+              (cond
+               ((eq (char-after) ?{)
+                (when-let* ((close (ignore-errors (scan-sexps (point) 1))))
+                  (setq body (cons (point) close)
+                        done t)))
+               ((memq (char-after) '(?\; ?\))) (setq done t))
+               (t (forward-char 1))))))
+        body))))
+
+(defun cpp-devdocs--field-type (class member operator)
+  "Return the type of MEMBER in the definition of CLASS, or nil.
+The candidate must be a field of that class and is confirmed by its own
+hover, so a local variable of the same name inside a method body is not
+taken for the field."
+  (when-let* ((body (cpp-devdocs--class-body class)))
+    (save-excursion
+      (goto-char (car body))
+      (let (found)
+        (while (and (not found)
+                    (re-search-forward (concat "\\_<" (regexp-quote member) "\\_>")
+                                       (cdr body) t))
+          (let ((start (match-beginning 0)))
+            (when (and (eql (cpp-devdocs--innermost-block start) (car body))
+                       (not (cpp-devdocs--member-access-before-p start)))
+              (let ((hover (cpp-devdocs--hover start)))
+                (let ((header (cpp-devdocs--hover-header hover)))
+                  (when (and header
+                             (eq (car header) 'field)
+                             (equal (cdr header) member))
+                    (setq found (cpp-devdocs--hover-type hover operator start))))))))
+        found))))
+
+(defun cpp-devdocs--chain-type (chain operator)
+  "Return the type of the member expression CHAIN, or nil.
+CHAIN comes from `cpp-devdocs--receiver-chain'.  The first name is a
+variable and the rest are members of the class its type names, which has to
+be defined in this buffer."
+  (when chain
+    (let* ((base (car chain))
+           (base-pos (cdr base))
+           (decl (and (cpp-devdocs--plain-receiver-p base-pos)
+                      (cpp-devdocs--declaration-position (car base) base-pos)))
+           (info (and decl
+                      (cpp-devdocs--hover-type (cpp-devdocs--hover decl) operator))))
+      (when decl (setq info (plist-put info :at decl)))
+      (dolist (member (cdr chain))
+        (when (and info (plist-get info :name))
+          (setq info (cpp-devdocs--field-type (plist-get info :name) (car member) operator))))
+      info)))
+
 (defun cpp-devdocs--member-at-point ()
   "Return (METHOD METHOD-POS RECEIVER-POS) for the member expression at point.
 METHOD and METHOD-POS are nil for an unfinished access such as `lifo.'."
@@ -416,8 +701,8 @@ METHOD and METHOD-POS are nil for an unfinished access such as `lifo.'."
 
 (defun cpp-devdocs--block-chain (position)
   "Return the enclosing open-paren positions at POSITION, outermost first.
-`save-excursion' matters: `syntax-ppss' moves point to the paren it reports,
-and callers keep searching from where they were."
+`save-excursion' matters here: `syntax-ppss' moves point to the paren it
+reports, and callers keep searching from where they were."
   (save-excursion
     (let ((chain nil)
           (pos position))
@@ -469,6 +754,8 @@ pick, whether or not this package has an article for its type."
             (position-chain (cpp-devdocs--block-chain position))
             found)
         (while (and (not found)
+                    (not cpp-devdocs--lsp-error)
+                    (not cpp-devdocs--budget-exceeded)
                     (re-search-backward
                      (concat "\\_<" (regexp-quote name) "\\_>") nil t))
           (let* ((start (match-beginning 0))
@@ -490,36 +777,73 @@ pick, whether or not this package has an article for its type."
                   (setq found start))))))
         found))))
 
-(defun cpp-devdocs--type-token-position (token position)
-  "Return the position of TOKEN before POSITION, or nil.
-Used to ask clangd about the type a declaration was written with."
+(defconst cpp-devdocs--token-window 200
+  "How far around a declaration the type it was written with is looked for.")
+
+(defun cpp-devdocs--statement-bounds (position)
+  "Return (START . END) of the declaration around POSITION.
+The declaration is bounded by `;', `{' and `}' so that a type written in an
+initializer (`auto v = vector<int>{}') is inside it while neighbouring
+declarations are not."
+  (save-excursion
+    (goto-char position)
+    (let ((end (if (re-search-forward "[;{}]" nil t) (match-beginning 0) (point-max))))
+      (goto-char position)
+      (cons (if (re-search-backward "[;{}]" nil t) (match-end 0) (point-min))
+            end))))
+
+(defun cpp-devdocs--type-token-positions (token position)
+  "Return positions where TOKEN is spelled around the declaration at POSITION.
+The candidates come from the whole declaration, so a type written after the
+variable (`auto v = vector<int>{}') is found as well as one written before
+it.  They are returned nearest-first and at most three of them."
   (when (and token position)
     (save-excursion
-      (goto-char position)
-      (when (re-search-backward (concat "\\_<" (regexp-quote token) "\\_>")
-                                (max (point-min) (- position 200)) t)
-        (match-beginning 0)))))
+      (let* ((bounds (cpp-devdocs--statement-bounds position))
+             (start (max (car bounds) (- position cpp-devdocs--token-window)))
+             (end (min (cdr bounds) (+ position cpp-devdocs--token-window)))
+             (regexp (concat "\\_<" (regexp-quote token) "\\_>"))
+             (found nil))
+        (goto-char position)
+        (while (re-search-backward regexp start t)
+          (push (match-beginning 0) found))
+        (goto-char position)
+        (while (re-search-forward regexp end t)
+          (push (match-beginning 0) found))
+        (seq-take (sort (delete-dups found)
+                        (lambda (a b) (< (abs (- a position)) (abs (- b position)))))
+                  3)))))
+
+;;;; Deciding on the type
 
 (defun cpp-devdocs--std-type-p (info position)
   "Return non-nil when the type in INFO is known to be a standard library one.
-An unqualified name (\(clangd omits `std::' under a using-directive) is
-confirmed by hovering the declaration token, where clangd either writes
-`provided by <header>' or spells the alias target with its namespace."
-  (or (plist-get info :qualified)
-      (if cpp-devdocs--lsp-error
-          (user-error "clangd request failed: %s" cpp-devdocs--lsp-error)
-        (let* ((token (or (plist-get info :raw-head) (plist-get info :name)))
-               (token-pos (cpp-devdocs--type-token-position token position)))
-          (and token-pos
-               (let ((owner (cpp-devdocs--hover-owner (cpp-devdocs--hover token-pos))))
-                 (and owner (plist-get owner :qualified))))))))
+`:namespace' settles the question when clangd spelled one: only `std' counts,
+so `my::vector' is never taken for `std::vector'.  An unqualified name
+\(clangd drops `std::' under a using-directive) is confirmed by hovering the
+type where the declaration spells it, which is where clangd writes
+`provided by <header>' or names an alias target."
+  (let ((namespace (plist-get info :namespace)))
+    (cond
+     ((equal namespace "std") t)
+     (namespace nil)
+     ((plist-get info :qualified) t)
+     (cpp-devdocs--lsp-error
+      (user-error "clangd request failed: %s" cpp-devdocs--lsp-error))
+     (t (let ((token (or (plist-get info :raw-head) (plist-get info :name))))
+          (seq-some (lambda (pos)
+                      (let ((owner (cpp-devdocs--hover-owner (cpp-devdocs--hover pos))))
+                        (and owner (plist-get owner :qualified))))
+                    (cpp-devdocs--type-token-positions token position)))))))
 
 (defun cpp-devdocs--type-container (info position)
   "Return the container name documented for type INFO, or nil.
-POSITION is where the type is used, for `cpp-devdocs--std-type-p'.  A known
-type without an article signals `user-error' instead of trying another name."
+POSITION is where the type is used, for `cpp-devdocs--std-type-p'; a
+declaration position recorded in INFO takes precedence.  A known type without
+an article signals `user-error' instead of trying another name."
   (when (and info (plist-get info :name))
-    (let ((name (plist-get info :name)))
+    (let ((name (plist-get info :name))
+          (position (or (plist-get info :at) position)))
       (cond
        ((not (cpp-devdocs--documented-p name))
         (user-error "clangd reports type `%s' here; no local DevDocs article for it"
@@ -534,7 +858,8 @@ type without an article signals `user-error' instead of trying another name."
 (defun cpp-devdocs--container-at-point (method method-pos receiver-pos receiver-name operator)
   "Return the documented container name for the member expression at point.
 Sources are tried in order: the member hover's owner, the receiver hover's
-type, the type at the receiver's declaration, and member completions."
+type, the type at the receiver's declaration, and member completions.  The
+declaration is only consulted for a receiver that is a variable on its own."
   (let* ((hover-pos (or method-pos receiver-pos (point)))
          (hover (cpp-devdocs--hover hover-pos))
          (receiver-hover (cond ((null receiver-pos) nil)
@@ -544,15 +869,77 @@ type, the type at the receiver's declaration, and member completions."
      (and method (cpp-devdocs--type-container (cpp-devdocs--hover-owner hover) nil))
      (and receiver-pos
           (cpp-devdocs--type-container
-           (cpp-devdocs--hover-type receiver-hover operator) receiver-pos))
+           (cpp-devdocs--hover-type receiver-hover operator receiver-pos) receiver-pos))
      (let ((decl-pos (and receiver-pos
+                          (cpp-devdocs--plain-receiver-p receiver-pos)
                           (cpp-devdocs--declaration-position receiver-name receiver-pos))))
        (and decl-pos
             (cpp-devdocs--type-container
-             (cpp-devdocs--hover-type (cpp-devdocs--hover decl-pos) operator)
+             (cpp-devdocs--hover-type (cpp-devdocs--hover decl-pos) operator decl-pos)
              decl-pos)))
+     (let ((chain-type (and receiver-pos
+                            (not (cpp-devdocs--plain-receiver-p receiver-pos))
+                            (cpp-devdocs--chain-type
+                             (cpp-devdocs--receiver-chain receiver-pos) operator))))
+       (and chain-type
+            (cpp-devdocs--type-container chain-type receiver-pos)))
      (and receiver-pos (null method)
+          (not cpp-devdocs--budget-exceeded)
+          (not cpp-devdocs--lsp-error)
           (cpp-devdocs--container-from-completion)))))
+
+;;;; Guessing from member completions
+
+(defconst cpp-devdocs--min-score 0.45
+  "The best member match must be strictly above this to be used.")
+
+(defconst cpp-devdocs--ambiguity 0.05
+  "How close two candidates may be before the user is asked.")
+
+(defun cpp-devdocs--member-scores (labels containers members)
+  "Return ((CONTAINER . SCORE) ...) for CONTAINERS, best first.
+LABELS are clangd's completion labels and MEMBERS a hash table from container
+to its member names.  SCORE is the Jaccard similarity of the two member
+sets."
+  (let (scores)
+    (dolist (container containers)
+      (let* ((article (or (cdr (assoc container cpp-devdocs-aliases)) container))
+             (methods (delete-dups (copy-sequence (gethash article members))))
+             (common (cl-count-if (lambda (label) (member label methods)) labels))
+             (union (+ (length labels) (length methods) (- common))))
+        (push (cons container
+                    (if (or (null labels) (null methods) (<= union 0))
+                        0.0
+                      (/ (float common) union)))
+              scores)))
+    (sort scores (lambda (a b) (> (cdr a) (cdr b))))))
+
+(defun cpp-devdocs--choose-container (scores)
+  "Return the container chosen from SCORES, or `ambiguous', or nil.
+The best score must be strictly above `cpp-devdocs--min-score'; a runner-up
+closer than `cpp-devdocs--ambiguity' makes the choice ambiguous."
+  (when (and scores (> (cdar scores) cpp-devdocs--min-score))
+    (if (and (cadr scores)
+             (< (- (cdar scores) (cdadr scores)) cpp-devdocs--ambiguity))
+        'ambiguous
+      (caar scores))))
+
+(defun cpp-devdocs--ambiguous-candidates (scores)
+  "Return the containers of SCORES within `cpp-devdocs--ambiguity' of the best.
+Two names that resolve to the same article (a type and its alias) are offered
+once."
+  (let ((best (cdar scores))
+        (seen (make-hash-table :test 'equal))
+        candidates)
+    (dolist (item scores)
+      (when (< (- best (cdr item)) cpp-devdocs--ambiguity)
+        (let* ((name (car item))
+               (entry (cpp-devdocs--entry (concat "std::" name)))
+               (key (or (and entry (alist-get 'path entry)) name)))
+          (unless (gethash key seen)
+            (puthash key t seen)
+            (setq candidates (append candidates (list name)))))))
+    candidates))
 
 (defun cpp-devdocs--container-from-completion ()
   "Infer a container after a bare dot from clangd's member completions.
@@ -565,32 +952,15 @@ equally well, and give up when none of them is close enough."
          (labels (delete-dups
                   (mapcar #'lsp:completion-item-label (append items nil)))))
     (when labels
-      (let ((members (make-hash-table :test 'equal))
-            (seen (make-hash-table :test 'equal))
-            scores)
-        (dolist (entry (cpp-devdocs--index-entries))
-          (let ((name (alist-get 'name entry)))
-            (when (string-match "\\`std::\\([[:alnum:]_]+\\)::\\(.+\\)\\'" name)
-              (let ((container (match-string 1 name))
-                    (member (match-string 2 name)))
-                (unless (gethash name seen)
-                  (puthash name t seen)
-                  (puthash container (cons member (gethash container members)) members))))))
-        (dolist (container cpp-devdocs-containers)
-          (let* ((methods (delete-dups (gethash container members)))
-                 (common (cl-count-if (lambda (label) (member label methods)) labels))
-                 (score (if (or (null labels) (null methods)) 0.0
-                          (/ (float common)
-                             (+ (length labels) (length methods) (- common))))))
-            (push (cons container score) scores)))
-        (setq scores (sort scores (lambda (a b) (> (cdr a) (cdr b)))))
-        (when (and scores (> (cdar scores) 0.45))
-          (if (and (cadr scores) (< (- (cdar scores) (cdadr scores)) 0.05))
-              (completing-read "Container (clangd members are ambiguous): "
-                               (mapcar #'car (cl-remove-if
-                                              (lambda (item) (< (cdr item) (- (cdar scores) 0.05)))
-                                              scores)) nil t)
-            (caar scores)))))))
+      (let* ((index (cpp-devdocs--index))
+             (members (and index (plist-get index :members)))
+             (scores (cpp-devdocs--member-scores labels cpp-devdocs-containers members)))
+        (let ((choice (cpp-devdocs--choose-container scores)))
+          (cond
+           ((eq choice 'ambiguous)
+            (completing-read "Container (clangd members are ambiguous): "
+                             (cpp-devdocs--ambiguous-candidates scores) nil t))
+           ((stringp choice) choice)))))))
 
 ;;;###autoload
 (defun cpp-devdocs-at-point ()
@@ -605,11 +975,17 @@ workspace is running."
   (unless (require 'devdocs nil t)
     (user-error "The `devdocs' package is not installed"))
   (unless (cpp-devdocs--documented-p "vector")
-    (user-error "No C++ DevDocs dataset in %s; run M-x devdocs-install RET cpp or set `cpp-devdocs-data-dir'"
-                (or (and (bound-and-true-p devdocs-data-dir)
-                         (expand-file-name devdocs-data-dir))
-                    "the DevDocs data directory")))
-  (let ((cpp-devdocs--lsp-error nil))
+    (user-error "%s" (or cpp-devdocs--index-error
+                        (format "No C++ DevDocs dataset in %s; run M-x devdocs-install RET cpp or set `cpp-devdocs-data-dir'"
+                                (or (cpp-devdocs--data-dir)
+                                    "the DevDocs data directory")))))
+  (let ((cpp-devdocs--lsp-error nil)
+        (cpp-devdocs--budget-exceeded nil)
+        (cpp-devdocs--request-count 0)
+        (cpp-devdocs--request-limit cpp-devdocs-max-requests)
+        (cpp-devdocs--deadline (and cpp-devdocs-time-budget
+                                    (+ (float-time) cpp-devdocs-time-budget)))
+        (cpp-devdocs--hover-cache (make-hash-table :test 'eql)))
     (pcase-let* ((`(,method ,method-pos ,receiver-pos)
                   (cpp-devdocs--member-at-point))
                  (receiver-name (cpp-devdocs--receiver-name receiver-pos))
@@ -621,9 +997,13 @@ workspace is running."
                                     (if method (concat "::" method) ""))))
                  (entry (and name (cpp-devdocs--entry name))))
       (unless container
-        (if cpp-devdocs--lsp-error
-            (user-error "clangd request failed: %s" cpp-devdocs--lsp-error)
-          (user-error "clangd found no documented standard type here; use M-x devdocs-lookup for a manual search")))
+        (cond
+         (cpp-devdocs--lsp-error
+          (user-error "clangd request failed: %s" cpp-devdocs--lsp-error))
+         (cpp-devdocs--budget-exceeded
+          (user-error "Gave up after %d requests without a settled type; use M-x devdocs-lookup for a manual search"
+                      cpp-devdocs--request-count))
+         (t (user-error "clangd found no documented standard type here; use M-x devdocs-lookup for a manual search"))))
       (unless entry
         (setq entry (cpp-devdocs--entry (concat "std::" container)))
         (unless entry
@@ -681,22 +1061,16 @@ installed."
                      :error))
   (unless (require 'lsp-mode nil t)
     (display-warning 'cpp-devdocs
-                     "`lsp-mode' is missing; clangd is reached through LSP"
-                     :error))
+                     "`lsp-mode' is missing; clangd is reached through LSP" :error))
   (unless (executable-find "clangd")
     (display-warning 'cpp-devdocs "clangd was not found in `exec-path'" :error))
-  (when (require 'devdocs nil t)
-    (unless (cpp-devdocs--documented-p "vector")
-      (display-warning
-       'cpp-devdocs
-       (format "No C++ DevDocs dataset in %s; run M-x devdocs-install RET cpp or set `cpp-devdocs-data-dir'%s"
-               (or (and (bound-and-true-p devdocs-data-dir)
-                        (expand-file-name devdocs-data-dir))
-                   "the DevDocs data directory")
-               (if cpp-devdocs--index-error
-                   (format " (%s)" cpp-devdocs--index-error)
-                 ""))
-       :error))))
+  (unless (cpp-devdocs--documented-p "vector")
+    (display-warning
+     'cpp-devdocs
+     (or cpp-devdocs--index-error
+         (format "No C++ DevDocs dataset in %s; run M-x devdocs-install RET cpp or set `cpp-devdocs-data-dir'"
+                 (or (cpp-devdocs--data-dir) "the DevDocs data directory")))
+     :error)))
 
 ;;;###autoload
 (defun cpp-devdocs-setup ()
