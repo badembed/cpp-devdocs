@@ -219,6 +219,21 @@ An unexpected prompt fails the test with the candidates it offered."
  "obj.x." nil "std::stack")
 
 (cpp-devdocs-integration--test
+ cpp-devdocs-it-nested-field-scope
+ "#include <stack>\n#include <vector>\nnamespace a {\nstruct Outer { struct Inner { std::vector<int> x; }; Inner inner; };\n}\nnamespace b {\nstruct Outer { struct Inner { std::stack<int> x; }; Inner inner; };\n}\nvoid f()\n{\n  b::Outer obj;\n  obj.inner.x.\n}\n"
+ "obj.inner.x." nil "std::stack")
+
+(cpp-devdocs-integration--test
+ cpp-devdocs-it-using-declaration-in-function
+ "#include <stack>\n#include <vector>\nstruct S { std::vector<int> x; };\nnamespace b {\nstruct S { std::stack<int> x; };\n}\nvoid f()\n{\n  using b::S;\n  S obj;\n  obj.x.\n}\n"
+ "obj.x." nil "std::stack")
+
+(cpp-devdocs-integration--test-error
+ cpp-devdocs-it-reopened-namespace
+ "#include <stack>\n#include <vector>\nstruct S { std::vector<int> x; int plain; };\nnamespace b {\nstruct S { std::stack<int> x; int plain; };\n}\nnamespace c { int z; }\nnamespace b {\nvoid f()\n{\n  S obj;\n  obj.plain.\n}\n}\n"
+ "obj.plain." nil "no documented standard type")
+
+(cpp-devdocs-integration--test
  cpp-devdocs-it-pointer-chain
  "#include <stack>\nstruct S { std::stack<int> x; };\nvoid f()\n{\n  S* p = nullptr;\n  p->x.\n}\n"
  "p->x." nil "std::stack")

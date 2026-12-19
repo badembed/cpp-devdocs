@@ -66,6 +66,10 @@
   "### variable `obj`  \n\n---\nType: `b::S`  \n\n---\n```cpp\n// In f\nb::S obj\n```")
 (defconst cpp-devdocs-test--hover-var-s-pointer
   "### variable `p`  \n\n---\nType: `S *`  \n\n---\n```cpp\n// In f\nS *p\n```")
+(defconst cpp-devdocs-test--hover-var-b-outer
+  "### variable `obj`  \n\n---\nType: `b::Outer`  \n\n---\n```cpp\n// In f\nb::Outer obj\n```")
+(defconst cpp-devdocs-test--hover-field-inner
+  "### field `inner`  \n\n---\nType: `Inner`  \nOffset: 0 bytes  \nSize: 48 bytes, alignment 8 bytes  \n\n---\n```cpp\n// In Outer\npublic: Inner inner\n```")
 (defconst cpp-devdocs-test--hover-var-thing
   "### variable `x`  \n\n---\nType: `Thing`  \n\n---\n```cpp\n// In f\nThing x\n```")
 
@@ -694,6 +698,67 @@ spelled after the variable, not before it."
     (should-not (plist-get result :name))
     (should (string-match-p "no documented standard type"
                             (or (plist-get result :error) "")))))
+
+(ert-deftest cpp-devdocs-test-nested-field-scope ()
+  "`b::Outer obj; obj.inner.x.' follows `Inner' as declared inside `b::Outer'."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("obj" . "b::Outer obj;") . ,cpp-devdocs-test--hover-var-b-outer)
+                      (("inner" . "struct Outer { struct Inner { std::stack<int> x; }; Inner inner; };")
+                       . ,cpp-devdocs-test--hover-field-inner)
+                      (("inner" . "struct Outer { struct Inner { std::vector<int> x; }; Inner inner; };")
+                       . ,cpp-devdocs-test--hover-field-inner)
+                      (("x" . "struct Outer { struct Inner { std::stack<int> x; }; Inner inner; };")
+                       . ,cpp-devdocs-test--hover-field-stack)
+                      (("x" . "struct Outer { struct Inner { std::vector<int> x; }; Inner inner; };")
+                       . ,cpp-devdocs-test--hover-field-vector))
+                  (concat "namespace a {\n"
+                          "struct Outer { struct Inner { std::vector<int> x; }; Inner inner; };\n"
+                          "}\n"
+                          "namespace b {\n"
+                          "struct Outer { struct Inner { std::stack<int> x; }; Inner inner; };\n"
+                          "}\n"
+                          "void f()\n{\n  b::Outer obj;\n  obj.inner.x.\n}\n")
+                  "obj.inner.x.")))
+    (should (equal (plist-get result :name) "std::stack"))))
+
+(ert-deftest cpp-devdocs-test-reopened-namespace-is-not-guessed ()
+  "A `namespace b' reopened around the use holds the class C++ would find.
+The global `struct S' is not that class, so nothing is opened in its place."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("obj" . "S obj;") . ,cpp-devdocs-test--hover-var-s)
+                      (("x" . "struct S { std::stack<int> x; };")
+                       . ,cpp-devdocs-test--hover-field-stack)
+                      (("x" . "struct S { std::vector<int> x; };")
+                       . ,cpp-devdocs-test--hover-field-vector))
+                  (concat "struct S { std::vector<int> x; };\n"
+                          "namespace b {\n"
+                          "struct S { std::stack<int> x; };\n"
+                          "}\n"
+                          "namespace c { int z; }\n"
+                          "namespace b {\n"
+                          "void f()\n{\n  S obj;\n  obj.x.\n}\n}\n")
+                  "obj.x.")))
+    (should-not (plist-get result :name))
+    (should (string-match-p "no documented standard type"
+                            (or (plist-get result :error) "")))))
+
+(ert-deftest cpp-devdocs-test-using-declaration-in-function ()
+  "A `using b::S;' inside the function makes an unqualified `S' that class.
+Unlike a namespace-scope declaration it hides the global `struct S' instead
+of conflicting with it, so the code is valid and the field is `b::S's."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("obj" . "S obj;") . ,cpp-devdocs-test--hover-var-s)
+                      (("x" . "struct S { std::stack<int> x; };")
+                       . ,cpp-devdocs-test--hover-field-stack)
+                      (("x" . "struct S { std::vector<int> x; };")
+                       . ,cpp-devdocs-test--hover-field-vector))
+                  (concat "struct S { std::vector<int> x; };\n"
+                          "namespace b {\n"
+                          "struct S { std::stack<int> x; };\n"
+                          "}\n"
+                          "void f()\n{\n  using b::S;\n  S obj;\n  obj.x.\n}\n")
+                  "obj.x.")))
+    (should (equal (plist-get result :name) "std::stack"))))
 
 (ert-deftest cpp-devdocs-test-pointer-chain ()
   "`p->x.' resolves the field through the arrow, pointer included."

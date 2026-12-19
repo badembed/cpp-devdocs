@@ -628,18 +628,32 @@ walk stops at the first name that is not reached through `.` or `->'."
                      start (cpp-devdocs--access-operator-before start))))))
     chain))
 
+(defun cpp-devdocs--block-namespace (open)
+  "Return the namespace the block OPEN opens, or nil for any other block.
+Only a `namespace NAME' written right before the brace counts, so a namespace
+declared elsewhere in the buffer is never mistaken for the enclosing one."
+  (save-excursion
+    (goto-char open)
+    (skip-chars-backward " \t\n")
+    (when (looking-back
+           "\\_<namespace\\_>[ \t\n]+\\([A-Za-z_][A-Za-z0-9_:]*\\)"
+           (max (point-min) (- (point) 120)) t)
+      (match-string 1))))
+
 (defun cpp-devdocs--enclosing-namespaces (position)
-  "Return the names of the namespaces enclosing POSITION, outermost first."
-  (let (names)
-    (dolist (open (cpp-devdocs--block-chain position))
-      (save-excursion
-        (goto-char open)
-        (skip-chars-backward " \t\n")
-        (when (re-search-backward
-               "\\_<namespace\\_>[ \t\n]+\\([A-Za-z_][A-Za-z0-9_:]*\\)"
-               (max (point-min) (- (point) 80)) t)
-          (setq names (append names (list (match-string 1)))))))
-    names))
+  "Return the namespaces of the blocks enclosing POSITION, outermost first.
+A block that is not a namespace contributes nothing, so a `namespace b' that
+was closed before POSITION is not part of its path."
+  (delq nil (mapcar #'cpp-devdocs--block-namespace
+                    (cpp-devdocs--block-chain position))))
+
+(defun cpp-devdocs--namespace-prefix-p (path names)
+  "Return non-nil when the namespace path PATH leads to NAMES.
+An empty PATH is global scope, which is visible from everywhere and so never
+hides a definition."
+  (and path
+       (<= (length path) (length names))
+       (equal path (seq-take names (length path)))))
 
 (defun cpp-devdocs--class-bodies (class)
   "Return the candidates of CLASS defined in this buffer.
@@ -672,27 +686,53 @@ never waits for one."
                (t (forward-char 1))))))
         bodies))))
 
-(defun cpp-devdocs--using-declaration-p (class)
-  "Return non-nil when this buffer declares `using NS::CLASS'.
-Such a declaration lets an unqualified CLASS name a class defined elsewhere,
-which the search in `cpp-devdocs--class-body' does not follow."
-  (save-excursion
-    (goto-char (point-min))
-    (re-search-forward
-     (concat "\\_<using[ \t\n]+[A-Za-z_][A-Za-z0-9_:]*::"
-             (regexp-quote class) "\\_>")
-     nil t)))
+(defun cpp-devdocs--using-declarations (class)
+  "Return ((POSITION . NAMESPACE) ...) for `using NAMESPACE::CLASS' here."
+  (let (found)
+    (save-excursion
+      (goto-char (point-min))
+      (while (re-search-forward
+              (concat "\\_<using[ \t\n]+\\([A-Za-z_][A-Za-z0-9_:]*\\)::"
+                      (regexp-quote class) "\\_>")
+              nil t)
+        (push (cons (match-beginning 0) (match-string 1)) found)))
+    (nreverse found)))
+
+(defun cpp-devdocs--namespace-scope-p (position)
+  "Return non-nil when POSITION is at namespace scope, not in a body.
+A `using' inside a function or class body hides outer names, which is valid
+C++; at namespace scope it collides with a class of the same name there."
+  (let ((block (cpp-devdocs--innermost-block position)))
+    (or (null block)
+        (cpp-devdocs--block-namespace block))))
+
+(defun cpp-devdocs--using-conflict-p (using bodies)
+  "Return non-nil when USING declares a name taken at the same scope.
+USING is (POSITION . NAMESPACE) from `cpp-devdocs--using-declarations' and
+BODIES are the candidate definitions of the class.  A namespace-scope
+`using NS::S;' next to a `struct S' of that scope is ill-formed C++, and
+clangd keeps the class, so nothing is assumed then."
+  (and (cpp-devdocs--namespace-scope-p (car using))
+       (let ((scope (cpp-devdocs--block-chain (car using))))
+         (cl-some (lambda (candidate)
+                    (equal (cpp-devdocs--block-chain (car (car candidate)))
+                           scope))
+                  bodies))))
 
 (defun cpp-devdocs--class-body (class namespace &optional position)
   "Return the (OPEN . CLOSE) positions of the body of CLASS in this buffer.
 NAMESPACE is the namespace the type was written with, or nil when the name
 is unqualified; POSITION is where the type is written.  A qualified name
-picks the definition in that namespace.  An unqualified one is looked up the
-way C++ does, among the definitions whose braces also enclose POSITION: the
-innermost one wins and a tie is not guessed between.  `using ...::CLASS'
-would point the name at another class, so an unqualified name is not
-resolved at all then.  Only a single candidate is ever returned, so an
-uncertain search gives nothing."
+picks the definition in that namespace.
+
+An unqualified name is resolved as C++ would at POSITION.  A `using
+NS::CLASS' in a scope around POSITION settles it as that class, unless the
+declaration sits at namespace scope next to a class of the same name, which
+is ill-formed and where clangd keeps the class.  Without one, the definition
+whose braces also enclose POSITION wins, innermost first; a tie, or a
+definition in a namespace opened again in another block, which may hold the
+class C++ finds here, gives nothing.  Only a single candidate is ever
+returned, so an uncertain search gives nothing."
   (let ((bodies (cpp-devdocs--class-bodies class)))
     (cond
      ((null class) nil)
@@ -705,24 +745,43 @@ uncertain search gives nothing."
                 bodies)))
           (when (= 1 (length matching))
             (car (car matching))))))
-     ((cpp-devdocs--using-declaration-p class) nil)
      (t
-      (let* ((scope (cpp-devdocs--block-chain (or position (point))))
-             (visible
-              (delq nil
-                    (mapcar (lambda (candidate)
-                              (let ((chain (cpp-devdocs--block-chain
-                                            (car (car candidate)))))
-                                (and (cpp-devdocs--visible-p chain scope)
-                                     (cons (car candidate) (length chain)))))
-                            bodies)))
-             (depth (apply #'max 0 (mapcar #'cdr visible)))
-             (deepest (cl-remove-if-not
-                       (lambda (candidate)
-                         (= (cdr candidate) depth))
-                       visible)))
-        (when (= 1 (length deepest))
-          (car (car deepest))))))))
+      (let* ((at (or position (point)))
+             (scope (cpp-devdocs--block-chain at))
+             (usings (cl-remove-if-not
+                      (lambda (using)
+                        (cpp-devdocs--visible-p
+                         (cpp-devdocs--block-chain (car using)) scope))
+                      (cpp-devdocs--using-declarations class)))
+             (targets (delete-dups (mapcar #'cdr usings))))
+        (cond
+         ((cdr targets) nil)
+         (targets
+          (if (cpp-devdocs--using-conflict-p (car usings) bodies)
+              nil
+            (cpp-devdocs--class-body class (car targets) at)))
+         (t
+          (let (visible elsewhere)
+            (dolist (candidate bodies)
+              (let ((chain (cpp-devdocs--block-chain (car (car candidate)))))
+                (cond
+                 ((cpp-devdocs--visible-p chain scope)
+                  (push (cons (car candidate) (length chain)) visible))
+                 ;; `namespace b' reopened in another block can hold the class
+                 ;; C++ looks up from here, so a visible definition further out
+                 ;; is not trusted.
+                 ((cpp-devdocs--namespace-prefix-p
+                   (nth 1 candidate)
+                   (cpp-devdocs--enclosing-namespaces at))
+                  (push candidate elsewhere)))))
+            (when (null elsewhere)
+              (let* ((depth (apply #'max 0 (mapcar #'cdr visible)))
+                     (deepest (cl-remove-if-not
+                               (lambda (candidate)
+                                 (= (cdr candidate) depth))
+                               visible)))
+                (when (= 1 (length deepest))
+                  (car (car deepest)))))))))))))
 
 (defun cpp-devdocs--field-type (class namespace member operator &optional position)
   "Return the type of MEMBER in the definition of CLASS, or nil.
@@ -772,7 +831,7 @@ be defined in this buffer; each access uses its own `.` or `->' operator."
                       (plist-get info :namespace)
                       (car (car member))
                       (cdr member)
-                      decl))))
+                      (or (plist-get info :at) decl)))))
       info)))
 
 (defun cpp-devdocs--member-at-point ()
