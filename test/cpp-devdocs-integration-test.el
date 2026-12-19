@@ -230,8 +230,8 @@ An unexpected prompt fails the test with the candidates it offered."
 
 (cpp-devdocs-integration--test-error
  cpp-devdocs-it-reopened-namespace
- "#include <stack>\n#include <vector>\nstruct S { std::vector<int> x; int plain; };\nnamespace b {\nstruct S { std::stack<int> x; int plain; };\n}\nnamespace c { int z; }\nnamespace b {\nvoid f()\n{\n  S obj;\n  obj.plain.\n}\n}\n"
- "obj.plain." nil "no documented standard type")
+ "#include <vector>\nnamespace b {\nstruct S { const std::vector<int> x{}; };\n}\nnamespace c { int z; }\nnamespace b {\nvoid f()\n{\n  S obj;\n  obj.x.\n}\n}\n"
+ "obj.x." nil "no documented standard type")
 
 (cpp-devdocs-integration--test
  cpp-devdocs-it-pointer-chain

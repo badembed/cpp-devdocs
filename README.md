@@ -111,18 +111,22 @@ first type clangd actually reports:
    definition is taken only when exactly one matches: `b::S obj;` looks at
    `struct S` inside `namespace b`, and an unqualified `S` is looked up where
    it is written — `S obj;` inside `namespace b` means the `b::S` declared
-   around it, not the global `struct S`.  A visible `using b::S;` settles the
-   name as that class (inside a function it hides the global class, which is
-   valid C++; at namespace scope next to a `struct S` it is ill-formed and
+   around it, not the global `struct S`.  A `using b::S;` in an enclosing
+   scope, written before the type and outside comments and strings, settles
+   the name as that class (inside a function it hides the global class, which
+   is valid C++; at namespace scope next to a `struct S` it is ill-formed and
    settles nothing).  Everything else that leaves the name uncertain — a tie
    between definitions, a conflicting `using`, or a `namespace b` reopened in
-   another block around the use — opens nothing rather than a foreign type;
+   another block around the use — is ambiguity rather than missing
+   information: the command opens nothing rather than a foreign type and does
+   not fall through to member completions;
 5. **member completion matching** — only when no declaration is reachable
-   (e.g. a field of a class defined in a header).  clangd's completion labels
-   are compared against the member lists of the installed container articles
-   (Jaccard score).  Two candidates closer than 0.05 to the best score (which
-   must be above 0.45) make the command ask instead of guessing, and a
-   cancelled prompt opens nothing.
+   (e.g. a field of a class defined in a header; the lookup must have said
+   that the buffer knows nothing about the class name, not that it is
+   ambiguous).  clangd's completion labels are compared against the member
+   lists of the installed container articles (Jaccard score).  Two candidates
+   closer than 0.05 to the best score (which must be above 0.45) make the
+   command ask instead of guessing, and a cancelled prompt opens nothing.
 
 Three rules keep the chain honest:
 
@@ -227,7 +231,7 @@ about 180 ms once, and is excluded from the averages above).
 Unit tests need neither clangd nor an installed dataset: they build a small
 dataset in a temporary directory, feed recorded clangd payloads through an
 `lsp-request` stand-in and check the whole resolution chain, the request
-counts and the index cache (67 tests, about 3 s).
+counts and the index cache (70 tests, about 3 s).
 
 ```sh
 emacs --batch -Q -L . -L test \

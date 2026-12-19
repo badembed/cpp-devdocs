@@ -687,7 +687,8 @@ never waits for one."
         bodies))))
 
 (defun cpp-devdocs--using-declarations (class)
-  "Return ((POSITION . NAMESPACE) ...) for `using NAMESPACE::CLASS' here."
+  "Return ((POSITION . NAMESPACE) ...) for `using NAMESPACE::CLASS' here.
+Text in comments and string literals is not a declaration and is skipped."
   (let (found)
     (save-excursion
       (goto-char (point-min))
@@ -695,7 +696,12 @@ never waits for one."
               (concat "\\_<using[ \t\n]+\\([A-Za-z_][A-Za-z0-9_:]*\\)::"
                       (regexp-quote class) "\\_>")
               nil t)
-        (push (cons (match-beginning 0) (match-string 1)) found)))
+        ;; `syntax-ppss' moves point and would make the search find the same
+        ;; match for ever, so position and name are taken off it first.
+        (let ((position (match-beginning 0))
+              (namespace (match-string 1)))
+          (unless (nth 8 (save-excursion (syntax-ppss position)))
+            (push (cons position namespace) found)))))
     (nreverse found)))
 
 (defun cpp-devdocs--namespace-scope-p (position)
@@ -726,13 +732,16 @@ is unqualified; POSITION is where the type is written.  A qualified name
 picks the definition in that namespace.
 
 An unqualified name is resolved as C++ would at POSITION.  A `using
-NS::CLASS' in a scope around POSITION settles it as that class, unless the
-declaration sits at namespace scope next to a class of the same name, which
-is ill-formed and where clangd keeps the class.  Without one, the definition
-whose braces also enclose POSITION wins, innermost first; a tie, or a
-definition in a namespace opened again in another block, which may hold the
-class C++ finds here, gives nothing.  Only a single candidate is ever
-returned, so an uncertain search gives nothing."
+NS::CLASS' written before POSITION in a scope around it settles the name as
+that class, unless the declaration sits at namespace scope next to a class of
+the same name, which is ill-formed and where clangd keeps the class.  Without
+one, the definition whose braces also enclose POSITION wins, innermost first.
+
+The value is the body, `ambiguous' when several definitions compete for the
+name (a tie, two `using' targets, a conflicting `using', or a namespace
+opened again in another block, which may hold the class C++ finds here), and
+nil when this buffer says nothing about the name.  Only a single candidate
+is ever returned."
   (let ((bodies (cpp-devdocs--class-bodies class)))
     (cond
      ((null class) nil)
@@ -743,22 +752,24 @@ returned, so an uncertain search gives nothing."
                 (lambda (candidate)
                   (equal (nth 1 candidate) wanted))
                 bodies)))
-          (when (= 1 (length matching))
-            (car (car matching))))))
+          (cond
+           ((= 1 (length matching)) (car (car matching)))
+           (matching 'ambiguous)))))
      (t
       (let* ((at (or position (point)))
              (scope (cpp-devdocs--block-chain at))
              (usings (cl-remove-if-not
                       (lambda (using)
-                        (cpp-devdocs--visible-p
-                         (cpp-devdocs--block-chain (car using)) scope))
+                        (and (< (car using) at)
+                             (cpp-devdocs--visible-p
+                              (cpp-devdocs--block-chain (car using)) scope)))
                       (cpp-devdocs--using-declarations class)))
              (targets (delete-dups (mapcar #'cdr usings))))
         (cond
-         ((cdr targets) nil)
+         ((cdr targets) 'ambiguous)
          (targets
           (if (cpp-devdocs--using-conflict-p (car usings) bodies)
-              nil
+              'ambiguous
             (cpp-devdocs--class-body class (car targets) at)))
          (t
           (let (visible elsewhere)
@@ -774,47 +785,56 @@ returned, so an uncertain search gives nothing."
                    (nth 1 candidate)
                    (cpp-devdocs--enclosing-namespaces at))
                   (push candidate elsewhere)))))
-            (when (null elsewhere)
+            (cond
+             (elsewhere 'ambiguous)
+             (t
               (let* ((depth (apply #'max 0 (mapcar #'cdr visible)))
                      (deepest (cl-remove-if-not
                                (lambda (candidate)
                                  (= (cdr candidate) depth))
                                visible)))
-                (when (= 1 (length deepest))
-                  (car (car deepest)))))))))))))
+                (cond
+                 ((null deepest) nil)
+                 ((= 1 (length deepest)) (car (car deepest)))
+                 (t 'ambiguous)))))))))))))
 
 (defun cpp-devdocs--field-type (class namespace member operator &optional position)
   "Return the type of MEMBER in the definition of CLASS, or nil.
 NAMESPACE tells which definition of CLASS is meant, POSITION where the type
-is written and OPERATOR the access operator used with MEMBER.  The candidate
-must be a field of that class and is confirmed by its own hover, so a local
-variable of the same name inside a method body is not taken for the field."
-  (when-let* ((body (cpp-devdocs--class-body class namespace position)))
-    (save-excursion
-      (goto-char (car body))
-      (let (found)
-        (while (and (not found)
-                    (re-search-forward (concat "\\_<" (regexp-quote member) "\\_>")
-                                       (cdr body) t))
-          (let ((start (match-beginning 0)))
-            ;; `save-excursion' keeps point at the end of the match for the
-            ;; next iteration whatever the checks below do.
-            (save-excursion
-              (when (and (eql (cpp-devdocs--innermost-block start) (car body))
-                         (not (cpp-devdocs--member-access-before-p start)))
-                (let* ((hover (cpp-devdocs--hover start))
-                       (header (cpp-devdocs--hover-header hover)))
-                  (when (and header
-                             (eq (car header) 'field)
-                             (equal (cdr header) member))
-                    (setq found (cpp-devdocs--hover-type hover operator start))))))))
-        found))))
+is written and OPERATOR the access operator used with MEMBER.  `ambiguous'
+when the definition of CLASS itself is.  The candidate must be a field of
+that class and is confirmed by its own hover, so a local variable of the same
+name inside a method body is not taken for the field."
+  (let ((body (cpp-devdocs--class-body class namespace position)))
+    (cond
+     ((eq body 'ambiguous) 'ambiguous)
+     (body
+      (save-excursion
+        (goto-char (car body))
+        (let (found)
+          (while (and (not found)
+                      (re-search-forward (concat "\\_<" (regexp-quote member) "\\_>")
+                                         (cdr body) t))
+            (let ((start (match-beginning 0)))
+              ;; `save-excursion' keeps point at the end of the match for the
+              ;; next iteration whatever the checks below do.
+              (save-excursion
+                (when (and (eql (cpp-devdocs--innermost-block start) (car body))
+                           (not (cpp-devdocs--member-access-before-p start)))
+                  (let* ((hover (cpp-devdocs--hover start))
+                         (header (cpp-devdocs--hover-header hover)))
+                    (when (and header
+                               (eq (car header) 'field)
+                               (equal (cdr header) member))
+                      (setq found (cpp-devdocs--hover-type hover operator start))))))))
+          found))))))
 
 (defun cpp-devdocs--chain-type (chain)
   "Return the type of the member expression CHAIN, or nil.
 CHAIN comes from `cpp-devdocs--receiver-chain'.  The first name is a
 variable and the rest are members of the class its type names, which has to
-be defined in this buffer; each access uses its own `.` or `->' operator."
+be defined in this buffer; each access uses its own `.` or `->' operator.
+`ambiguous' when a class name along the chain cannot be settled."
   (when chain
     (let* ((base (car chain))
            (name (car (car base)))
@@ -825,7 +845,7 @@ be defined in this buffer; each access uses its own `.` or `->' operator."
                       (cpp-devdocs--hover-type (cpp-devdocs--hover decl)
                                                (cdr base) decl))))
       (dolist (member (cdr chain))
-        (when (and info (plist-get info :name))
+        (when (and info (not (eq info 'ambiguous)) (plist-get info :name))
           (setq info (cpp-devdocs--field-type
                       (plist-get info :name)
                       (plist-get info :namespace)
@@ -1047,12 +1067,15 @@ an article signals `user-error' instead of trying another name."
   "Return the documented container name for the member expression at point.
 Sources are tried in order: the member hover's owner, the receiver hover's
 type, the type at the receiver's declaration, and member completions.  The
-declaration is only consulted for a receiver that is a variable on its own."
+declaration is only consulted for a receiver that is a variable on its own.
+A chain whose class name is ambiguous is an answer in itself: the completions
+are not guessed from then."
   (let* ((hover-pos (or method-pos receiver-pos (point)))
          (hover (cpp-devdocs--hover hover-pos))
          (receiver-hover (cond ((null receiver-pos) nil)
                                ((eql receiver-pos hover-pos) hover)
-                               (t (cpp-devdocs--hover receiver-pos)))))
+                               (t (cpp-devdocs--hover receiver-pos))))
+         (chain nil))
     (or
      (and method (cpp-devdocs--type-container (cpp-devdocs--hover-owner hover) nil))
      (and receiver-pos
@@ -1065,13 +1088,16 @@ declaration is only consulted for a receiver that is a variable on its own."
             (cpp-devdocs--type-container
              (cpp-devdocs--hover-type (cpp-devdocs--hover decl-pos) operator decl-pos)
              decl-pos)))
-     (let ((chain-type (and receiver-pos
-                            (not (cpp-devdocs--plain-receiver-p receiver-pos))
-                            (cpp-devdocs--chain-type
-                             (cpp-devdocs--receiver-chain receiver-pos)))))
-       (and chain-type
-            (cpp-devdocs--type-container chain-type receiver-pos)))
+     ;; `chain' is set on the way to the completion guess below, so an
+     ;; ambiguous class name stops before it.
+     (and (setq chain (and receiver-pos
+                           (not (cpp-devdocs--plain-receiver-p receiver-pos))
+                           (cpp-devdocs--chain-type
+                            (cpp-devdocs--receiver-chain receiver-pos))))
+          (not (eq chain 'ambiguous))
+          (cpp-devdocs--type-container chain receiver-pos))
      (and receiver-pos (null method)
+          (not (eq chain 'ambiguous))
           (not cpp-devdocs--budget-exceeded)
           (not cpp-devdocs--lsp-error)
           (cpp-devdocs--container-from-completion)))))

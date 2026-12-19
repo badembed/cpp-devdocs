@@ -723,24 +723,57 @@ spelled after the variable, not before it."
 
 (ert-deftest cpp-devdocs-test-reopened-namespace-is-not-guessed ()
   "A `namespace b' reopened around the use holds the class C++ would find.
-The global `struct S' is not that class, so nothing is opened in its place."
-  (let ((result (cpp-devdocs-test--lookup
-                    `((("obj" . "S obj;") . ,cpp-devdocs-test--hover-var-s)
-                      (("x" . "struct S { std::stack<int> x; };")
-                       . ,cpp-devdocs-test--hover-field-stack)
-                      (("x" . "struct S { std::vector<int> x; };")
-                       . ,cpp-devdocs-test--hover-field-vector))
-                  (concat "struct S { std::vector<int> x; };\n"
-                          "namespace b {\n"
-                          "struct S { std::stack<int> x; };\n"
-                          "}\n"
-                          "namespace c { int z; }\n"
-                          "namespace b {\n"
-                          "void f()\n{\n  S obj;\n  obj.x.\n}\n}\n")
-                  "obj.x.")))
-    (should-not (plist-get result :name))
-    (should (string-match-p "no documented standard type"
-                            (or (plist-get result :error) "")))))
+The global `struct S' is not that class, so nothing is opened in its place,
+and the member completions clangd would offer are not guessed from either."
+  (skip-unless (require 'lsp-mode nil t))
+  (let ((cpp-devdocs-test--completion
+         '("at" "back" "begin" "data" "empty" "end" "fill" "front" "size" "swap")))
+    (let ((result (cpp-devdocs-test--lookup
+                      `((("obj" . "S obj;") . ,cpp-devdocs-test--hover-var-s)
+                        (("x" . "struct S { std::stack<int> x; };")
+                         . ,cpp-devdocs-test--hover-field-stack)
+                        (("x" . "struct S { std::vector<int> x; };")
+                         . ,cpp-devdocs-test--hover-field-vector))
+                    (concat "struct S { std::vector<int> x; };\n"
+                            "namespace b {\n"
+                            "struct S { std::stack<int> x; };\n"
+                            "}\n"
+                            "namespace c { int z; }\n"
+                            "namespace b {\n"
+                            "void f()\n{\n  S obj;\n  obj.x.\n}\n}\n")
+                    "obj.x.")))
+      (should-not (plist-get result :name))
+      (should (string-match-p "no documented standard type"
+                              (or (plist-get result :error) "")))
+      (should-not (cl-find "textDocument/completion" (plist-get result :requests)
+                           :key #'car :test #'equal)))))
+
+(ert-deftest cpp-devdocs-test-class-lookup-tells-ambiguous-from-unknown ()
+  "`cpp-devdocs--class-body' separates `ambiguous' from nothing found."
+  (with-temp-buffer
+    (c++-mode)
+    (insert (concat "namespace b {\n"
+                    "struct S { std::stack<int> x; };\n"
+                    "struct S { std::vector<int> x; };\n"
+                    "void g() { S obj; }\n"
+                    "}\n"
+                    "namespace c {\n"
+                    "struct T { int y; };\n"
+                    "}\n"))
+    ;; Defined once and in scope: the body is returned.
+    (goto-char (point-min))
+    (search-forward "int y")
+    (let ((in-c (point)))
+      (should (consp (cpp-devdocs--class-body "T" nil in-c))))
+    ;; No definition of `U' here at all: no information, not ambiguity.
+    (should-not (cpp-devdocs--class-body "U" nil (point-min)))
+    ;; Two definitions of `S' visible from `g': neither a qualified nor an
+    ;; unqualified name can tell which one is meant.
+    (goto-char (point-min))
+    (search-forward "S obj")
+    (let ((in-b (match-beginning 0)))
+      (should (eq 'ambiguous (cpp-devdocs--class-body "S" nil in-b)))
+      (should (eq 'ambiguous (cpp-devdocs--class-body "S" "b" in-b))))))
 
 (ert-deftest cpp-devdocs-test-using-declaration-in-function ()
   "A `using b::S;' inside the function makes an unqualified `S' that class.
@@ -757,6 +790,41 @@ of conflicting with it, so the code is valid and the field is `b::S's."
                           "struct S { std::stack<int> x; };\n"
                           "}\n"
                           "void f()\n{\n  using b::S;\n  S obj;\n  obj.x.\n}\n")
+                  "obj.x.")))
+    (should (equal (plist-get result :name) "std::stack"))))
+
+(ert-deftest cpp-devdocs-test-using-in-comment-does-not-count ()
+  "A `using b::S;' inside a comment or a string is not a declaration."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("obj" . "S obj;") . ,cpp-devdocs-test--hover-var-s)
+                      (("x" . "struct S { std::stack<int> x; };")
+                       . ,cpp-devdocs-test--hover-field-stack)
+                      (("x" . "struct S { std::vector<int> x; };")
+                       . ,cpp-devdocs-test--hover-field-vector))
+                  (concat "struct S { std::stack<int> x; };\n"
+                          "namespace b {\n"
+                          "struct S { std::vector<int> x; };\n"
+                          "}\n"
+                          "void f()\n{\n"
+                          "  // using b::S;\n"
+                          "  const char *s = \"using b::S;\";\n"
+                          "  S obj;\n  obj.x.\n}\n")
+                  "obj.x.")))
+    (should (equal (plist-get result :name) "std::stack"))))
+
+(ert-deftest cpp-devdocs-test-using-after-declaration-does-not-count ()
+  "A `using' written after the declaration cannot name its class."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("obj" . "S obj;") . ,cpp-devdocs-test--hover-var-s)
+                      (("x" . "struct S { std::stack<int> x; };")
+                       . ,cpp-devdocs-test--hover-field-stack)
+                      (("x" . "struct S { std::vector<int> x; };")
+                       . ,cpp-devdocs-test--hover-field-vector))
+                  (concat "struct S { std::stack<int> x; };\n"
+                          "namespace b {\n"
+                          "struct S { std::vector<int> x; };\n"
+                          "}\n"
+                          "void f()\n{\n  S obj;\n  obj.x.\n  using b::S;\n}\n")
                   "obj.x.")))
     (should (equal (plist-get result :name) "std::stack"))))
 
