@@ -16,6 +16,7 @@
 
 (defvar c++-mode-hook)
 (defvar c++-ts-mode-hook)
+(defvar lsp-response-timeout)
 
 ;;; Recorded clangd 21 payloads
 
@@ -59,6 +60,12 @@
   "### field `x`  \n\n---\nType: `std::stack<int>`  \n\n---\n```cpp\n// In S\nstd::stack<int> x\n```")
 (defconst cpp-devdocs-test--hover-var-s
   "### variable `obj`  \n\n---\nType: `S`  \n\n---\n```cpp\n// In f\nS obj\n```")
+(defconst cpp-devdocs-test--hover-field-vector
+  "### field `x`  \n\n---\nType: `std::vector<int>`  \n\n---\n```cpp\n// In S\nstd::vector<int> x\n```")
+(defconst cpp-devdocs-test--hover-var-b-s
+  "### variable `obj`  \n\n---\nType: `b::S`  \n\n---\n```cpp\n// In f\nb::S obj\n```")
+(defconst cpp-devdocs-test--hover-var-s-pointer
+  "### variable `p`  \n\n---\nType: `S *`  \n\n---\n```cpp\n// In f\nS *p\n```")
 (defconst cpp-devdocs-test--hover-var-thing
   "### variable `x`  \n\n---\nType: `Thing`  \n\n---\n```cpp\n// In f\nThing x\n```")
 
@@ -622,6 +629,60 @@ spelled after the variable, not before it."
     (should-not (plist-get result :name))
     (should (string-match-p "no documented standard type" (or (plist-get result :error) "")))))
 
+(ert-deftest cpp-devdocs-test-unfinished-class-definition ()
+  "An unfinished class definition ends the search instead of spinning."
+  (with-temp-buffer
+    (c++-mode)
+    (insert "struct S { std::stack<int> x;\n")
+    (should-not (cpp-devdocs--class-body "S" nil))))
+
+(ert-deftest cpp-devdocs-test-class-definition-needs-one-candidate ()
+  "Two `struct S' definitions and an unqualified `S' resolve to nothing."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("obj" . "S obj;") . ,cpp-devdocs-test--hover-var-s)
+                      (("x" . "namespace a { struct S { std::vector<int> x; }; }")
+                       . ,cpp-devdocs-test--hover-field-vector)
+                      (("x" . "namespace b { struct S { std::stack<int> x; }; }")
+                       . ,cpp-devdocs-test--hover-field-stack))
+                  "namespace a { struct S { std::vector<int> x; }; }\nnamespace b { struct S { std::stack<int> x; }; }\nvoid f()\n{\n  S obj;\n  obj.x.\n}\n"
+                  "obj.x.")))
+    (should-not (plist-get result :name))
+    (should (string-match-p "no documented standard type" (or (plist-get result :error) "")))))
+
+(ert-deftest cpp-devdocs-test-class-namespace-disambiguates ()
+  "`b::S obj; obj.x.' takes the field of `b::S', not of `a::S'."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("obj" . "b::S obj;") . ,cpp-devdocs-test--hover-var-b-s)
+                      (("x" . "namespace a { struct S { std::vector<int> x; }; }")
+                       . ,cpp-devdocs-test--hover-field-vector)
+                      (("x" . "namespace b { struct S { std::stack<int> x; }; }")
+                       . ,cpp-devdocs-test--hover-field-stack))
+                  "namespace a { struct S { std::vector<int> x; }; }\nnamespace b { struct S { std::stack<int> x; }; }\nvoid f()\n{\n  b::S obj;\n  obj.x.\n}\n"
+                  "obj.x.")))
+    (should (equal (plist-get result :name) "std::stack"))))
+
+(ert-deftest cpp-devdocs-test-pointer-chain ()
+  "`p->x.' resolves the field through the arrow, pointer included."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("p" . "S* p;") . ,cpp-devdocs-test--hover-var-s-pointer)
+                      (("x" . "struct S { std::stack<int> x; };")
+                       . ,cpp-devdocs-test--hover-field-stack))
+                  "struct S { std::stack<int> x; };\nvoid f()\n{\n  S* p;\n  p->x.\n}\n"
+                  "p->x.")))
+    (should (equal (plist-get result :name) "std::stack"))))
+
+(ert-deftest cpp-devdocs-test-budget-exhausted-while-confirming ()
+  "Running out of requests while confirming a type reports the budget."
+  (let ((cpp-devdocs-max-requests 2))
+    (let ((result (cpp-devdocs-test--lookup
+                      `((("v" . "auto v = vector<int>{};") . ,cpp-devdocs-test--hover-var-auto-vector)
+                        (("vector" . "auto v = vector<int>{};") . ,cpp-devdocs-test--hover-class-vector-std))
+                    "using namespace std;\nvoid f()\n{\n  auto v = vector<int>{};\n  v.\n}\n"
+                    "v.")))
+      (should (string-match-p "Gave up" (or (plist-get result :error) "")))
+      (should-not (string-match-p "not a standard library type"
+                                  (or (plist-get result :error) ""))))))
+
 (ert-deftest cpp-devdocs-test-shadowed-closed-block ()
   "B1: a declaration from a closed sibling block is not used."
   (let ((result (cpp-devdocs-test--lookup
@@ -699,6 +760,36 @@ spelled after the variable, not before it."
       (should (string-match-p "gave up" (or (plist-get result :error) ""))))))
 
 ;;; Completion fallback
+
+(ert-deftest cpp-devdocs-test-request-timeout ()
+  "The wait is bounded by the command's deadline and the server timeout."
+  (skip-unless (require 'lsp-mode nil t))
+  (let ((cpp-devdocs--deadline (+ (float-time) 0.5)))
+    (let ((lsp-response-timeout nil))
+      (should (<= 0.3 (cpp-devdocs--request-timeout) 0.6)))
+    (let ((lsp-response-timeout 5))
+      (should (<= 0.3 (cpp-devdocs--request-timeout) 0.6)))
+    ;; A shorter server timeout is left to lsp-mode itself.
+    (let ((lsp-response-timeout 0.1))
+      (should-not (cpp-devdocs--request-timeout))))
+  ;; Without a deadline there is nothing to bound.
+  (let ((cpp-devdocs--deadline nil)
+        (lsp-response-timeout nil))
+    (should-not (cpp-devdocs--request-timeout))))
+
+(ert-deftest cpp-devdocs-test-time-budget-bounds-a-blocking-request ()
+  "A request that does not answer cannot hold the command past its budget,
+even when `lsp-response-timeout' tells lsp-mode to wait for ever."
+  (skip-unless (require 'lsp-mode nil t))
+  (let ((lsp-response-timeout nil)
+        (cpp-devdocs-time-budget 0.15)
+        (cpp-devdocs-test--delay 1.5)
+        (started (float-time)))
+    (let ((result (cpp-devdocs-test--lookup nil "void f()\n{\n  x.\n}\n" "x.")))
+      (should (< (- (float-time) started) 1.0))
+      (should (string-match-p "Gave up" (or (plist-get result :error) "")))
+      ;; The user's setting is untouched.
+      (should (null lsp-response-timeout)))))
 
 (ert-deftest cpp-devdocs-test-completion-empty-labels ()
   (skip-unless (require 'lsp-mode nil t))

@@ -105,8 +105,10 @@ first type clangd actually reports:
    variable;
 4. **the receiver's member chain** — `obj.x.` resolves through the type of
    `obj` and the declaration of the field `x` in the definition of that class
-   when the class is defined in the same buffer.  When it is not, the question
-   stays open;
+   when the class is defined in the same buffer, each step using its own `.`
+   or `->` operator.  The definition is taken only when exactly one matches:
+   `b::S obj;` looks at `struct S` inside `namespace b`, and two definitions
+   with an unqualified `S` leave the question open instead of picking one;
 5. **member completion matching** — only when no declaration is reachable
    (e.g. a field of a class defined in a header).  clangd's completion labels
    are compared against the member lists of the installed container articles
@@ -131,12 +133,18 @@ Three rules keep the chain honest:
 * **Requests are bounded.**  Each position is hovered at most once per command
   (a nil answer is remembered too), and `cpp-devdocs-max-requests` /
   `cpp-devdocs-time-budget` stop a lookup that cannot settle — the command
-  then reports that it gave up rather than guessing.  A failed LSP request is
+  then reports that it gave up rather than guessing — including when the
+  budget runs out while a type is still being confirmed, which is not the
+  same as clangd saying the type is not standard.  A failed LSP request is
   reported as such, and `C-g` still quits.  This matters because
   `lsp-request` is synchronous: it blocks Emacs until clangd answers or
   `lsp-response-timeout` expires (10 s by default, unbounded if a user set it
   to nil), so hovering every candidate declaration in a file with a hundred
   occurrences of a name could freeze Emacs for a hundred of those timeouts.
+  A request is therefore also waited for only as long as the command's own
+  budget allows, without touching `lsp-response-timeout`: a shorter server
+  timeout is left to lsp-mode, and a nil one is replaced by the remaining
+  budget for that wait.
 
 Type aliases are mapped to their article: `std::string::find` lives under
 `std::basic_string::find`, so `cpp-devdocs-aliases` handles `string`,

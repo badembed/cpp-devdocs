@@ -44,6 +44,7 @@
 
 (defvar devdocs-data-dir)
 (defvar devdocs--data-format-version)
+(defvar lsp-response-timeout)
 
 (declare-function devdocs--render "devdocs" (entry))
 (declare-function devdocs-goto-target "devdocs" ())
@@ -290,6 +291,20 @@ that changed the buffer.")
        (or (null cpp-devdocs--deadline)
            (< (float-time) cpp-devdocs--deadline))))
 
+(defun cpp-devdocs--request-timeout ()
+  "Return how long the next request may wait, or nil when no bound applies.
+The bound is what is left of `cpp-devdocs--deadline', unless the user's
+`lsp-response-timeout' is shorter: `lsp-request' already gives up at that
+one, and a nil `lsp-response-timeout' means it would otherwise wait for ever."
+  (let ((remaining (and cpp-devdocs--deadline
+                       (- cpp-devdocs--deadline (float-time))))
+        (response-timeout (and (boundp 'lsp-response-timeout)
+                               lsp-response-timeout)))
+    (when (and remaining
+               (or (null response-timeout)
+                   (< remaining response-timeout)))
+      (max 0.0 remaining))))
+
 (defun cpp-devdocs--request (method params)
   "Send an LSP request METHOD with PARAMS, within the command's budget.
 Return the result, or nil.  A failed request records its message in
@@ -309,11 +324,23 @@ hundred of those timeouts; the request and time budgets are what bound it."
     nil)
    (t
     (setq cpp-devdocs--request-count (1+ cpp-devdocs--request-count))
-    (condition-case err
-        (lsp-request method params)
-      (error
-       (setq cpp-devdocs--lsp-error (error-message-string err))
-       nil)))))
+    (let ((bound (cpp-devdocs--request-timeout))
+          (stopped nil))
+      (condition-case err
+          (if bound
+              ;; `lsp-request' waits synchronously for the server; the timer
+              ;; cuts that wait when the command's budget runs out, so an
+              ;; unresponsive clangd cannot hold Emacs longer than the budget.
+              (with-timeout (bound (setq stopped t))
+                (lsp-request method params))
+            (lsp-request method params))
+        (error
+         (if (or stopped
+                 (and cpp-devdocs--deadline
+                      (<= cpp-devdocs--deadline (float-time))))
+             (setq cpp-devdocs--budget-exceeded t)
+           (setq cpp-devdocs--lsp-error (error-message-string err)))
+         nil))))))
 
 (defun cpp-devdocs--hover-uncached (position)
   "Ask clangd for the hover text at POSITION."
@@ -581,9 +608,10 @@ variable, so they are not resolved through a declaration."
   (car (last (cpp-devdocs--block-chain position))))
 
 (defun cpp-devdocs--receiver-chain (position)
-  "Return the identifiers of the receiver ending at POSITION, outermost first.
-Positions come along as (NAME . POS) pairs, so `obj.x' gives two entries.
-The walk stops at the first name that is not reached through `.` or `->'."
+  "Return the names of the receiver ending at POSITION, outermost first.
+Each element is ((NAME . POS) . OPERATOR): the name, where it stands, and the
+access operator that follows it, which decides whether a pointer fits.  The
+walk stops at the first name that is not reached through `.` or `->'."
   (let ((chain nil)
         (pos position))
     (while pos
@@ -594,40 +622,78 @@ The walk stops at the first name that is not reached through `.` or `->'."
              (name (and bounds (buffer-substring-no-properties (car bounds) (cdr bounds)))))
         (if (null name)
             (setq pos nil)
-          (push (cons name pos) chain)
+          (push (cons (cons name pos) (cpp-devdocs--operator-after start)) chain)
           (setq pos (cpp-devdocs--receiver-before
                      start (cpp-devdocs--access-operator-before start))))))
     chain))
 
-(defun cpp-devdocs--class-body (class)
-  "Return the (OPEN . CLOSE) positions of the body of CLASS in this buffer.
-A class defined in another file leaves this nil."
+(defun cpp-devdocs--enclosing-namespaces (position)
+  "Return the names of the namespaces enclosing POSITION, outermost first."
+  (let (names)
+    (dolist (open (cpp-devdocs--block-chain position))
+      (save-excursion
+        (goto-char open)
+        (skip-chars-backward " \t\n")
+        (when (re-search-backward
+               "\\_<namespace\\_>[ \t\n]+\\([A-Za-z_][A-Za-z0-9_:]*\\)"
+               (max (point-min) (- (point) 80)) t)
+          (setq names (append names (list (match-string 1)))))))
+    names))
+
+(defun cpp-devdocs--class-bodies (class)
+  "Return the candidates of CLASS defined in this buffer.
+Each candidate is ((OPEN . CLOSE) . NAMESPACES) with the namespaces enclosing
+the definition.  A definition without its closing brace is skipped: the scan
+never waits for one."
   (when class
     (save-excursion
       (goto-char (point-min))
-      (let (body)
-        (while (and (not body)
-                    (re-search-forward
-                     (concat "\\_<\\(?:struct\\|class\\)[ \t\n]+"
-                             (regexp-quote class) "\\_>")
-                     nil t))
+      (let (bodies)
+        (while (re-search-forward
+                (concat "\\_<\\(?:struct\\|class\\)[ \t\n]+"
+                        (regexp-quote class) "\\_>")
+                nil t)
           (let ((done nil))
+            ;; The body starts at the next `{'; `struct S;' and `struct S :
+            ;; Base' end before one.  Every branch advances or stops.
             (while (and (not done) (not (eobp)))
               (cond
                ((eq (char-after) ?{)
-                (when-let* ((close (ignore-errors (scan-sexps (point) 1))))
-                  (setq body (cons (point) close)
-                        done t)))
+                (let ((close (ignore-errors (scan-sexps (point) 1))))
+                  ;; An unbalanced body (`struct S {' cut off) has no close:
+                  ;; nothing to search and no reason to wait for one.
+                  (when close
+                    (push (list (cons (point) close)
+                                (cpp-devdocs--enclosing-namespaces (point)))
+                          bodies))
+                  (setq done t)))
                ((memq (char-after) '(?\; ?\))) (setq done t))
                (t (forward-char 1))))))
-        body))))
+        bodies))))
 
-(defun cpp-devdocs--field-type (class member operator)
+(defun cpp-devdocs--class-body (class namespace)
+  "Return the (OPEN . CLOSE) positions of the body of CLASS in this buffer.
+NAMESPACE is the namespace the type was written with, or nil when it was
+unqualified.  Only a definition whose enclosing namespaces match is taken,
+and only when it is the single one: two classes of the same name would
+otherwise be guessed between, so an uncertain search returns nil."
+  (let* ((bodies (cpp-devdocs--class-bodies class))
+         (wanted (and namespace (split-string namespace "::" t)))
+         (matching
+          (cl-remove-if-not
+           (lambda (candidate)
+             (equal (nth 1 candidate) wanted))
+           bodies)))
+    (when (= 1 (length matching))
+      (car (car matching)))))
+
+(defun cpp-devdocs--field-type (class namespace member operator)
   "Return the type of MEMBER in the definition of CLASS, or nil.
-The candidate must be a field of that class and is confirmed by its own
-hover, so a local variable of the same name inside a method body is not
-taken for the field."
-  (when-let* ((body (cpp-devdocs--class-body class)))
+NAMESPACE tells which definition of CLASS is meant, OPERATOR is the access
+operator used with MEMBER.  The candidate must be a field of that class and
+is confirmed by its own hover, so a local variable of the same name inside a
+method body is not taken for the field."
+  (when-let* ((body (cpp-devdocs--class-body class namespace)))
     (save-excursion
       (goto-char (car body))
       (let (found)
@@ -635,32 +701,40 @@ taken for the field."
                     (re-search-forward (concat "\\_<" (regexp-quote member) "\\_>")
                                        (cdr body) t))
           (let ((start (match-beginning 0)))
-            (when (and (eql (cpp-devdocs--innermost-block start) (car body))
-                       (not (cpp-devdocs--member-access-before-p start)))
-              (let ((hover (cpp-devdocs--hover start)))
-                (let ((header (cpp-devdocs--hover-header hover)))
+            ;; `save-excursion' keeps point at the end of the match for the
+            ;; next iteration whatever the checks below do.
+            (save-excursion
+              (when (and (eql (cpp-devdocs--innermost-block start) (car body))
+                         (not (cpp-devdocs--member-access-before-p start)))
+                (let* ((hover (cpp-devdocs--hover start))
+                       (header (cpp-devdocs--hover-header hover)))
                   (when (and header
                              (eq (car header) 'field)
                              (equal (cdr header) member))
                     (setq found (cpp-devdocs--hover-type hover operator start))))))))
         found))))
 
-(defun cpp-devdocs--chain-type (chain operator)
+(defun cpp-devdocs--chain-type (chain)
   "Return the type of the member expression CHAIN, or nil.
 CHAIN comes from `cpp-devdocs--receiver-chain'.  The first name is a
 variable and the rest are members of the class its type names, which has to
-be defined in this buffer."
+be defined in this buffer; each access uses its own `.` or `->' operator."
   (when chain
     (let* ((base (car chain))
-           (base-pos (cdr base))
+           (name (car (car base)))
+           (base-pos (cdr (car base)))
            (decl (and (cpp-devdocs--plain-receiver-p base-pos)
-                      (cpp-devdocs--declaration-position (car base) base-pos)))
+                      (cpp-devdocs--declaration-position name base-pos)))
            (info (and decl
-                      (cpp-devdocs--hover-type (cpp-devdocs--hover decl) operator))))
-      (when decl (setq info (plist-put info :at decl)))
+                      (cpp-devdocs--hover-type (cpp-devdocs--hover decl)
+                                               (cdr base) decl))))
       (dolist (member (cdr chain))
         (when (and info (plist-get info :name))
-          (setq info (cpp-devdocs--field-type (plist-get info :name) (car member) operator))))
+          (setq info (cpp-devdocs--field-type
+                      (plist-get info :name)
+                      (plist-get info :namespace)
+                      (car (car member))
+                      (cdr member)))))
       info)))
 
 (defun cpp-devdocs--member-at-point ()
@@ -816,6 +890,21 @@ it.  They are returned nearest-first and at most three of them."
 
 ;;;; Deciding on the type
 
+(defun cpp-devdocs--stopped-p ()
+  "Return non-nil when the lookup can no longer ask clangd."
+  (or cpp-devdocs--lsp-error cpp-devdocs--budget-exceeded))
+
+(defun cpp-devdocs--report-stopped ()
+  "Signal the `user-error' explaining why the lookup stopped, or nil.
+Nothing is signalled when it did not stop."
+  (cond
+   (cpp-devdocs--lsp-error
+    (user-error "clangd request failed: %s" cpp-devdocs--lsp-error))
+   (cpp-devdocs--budget-exceeded
+    (user-error "Gave up after %d requests without a settled type; use M-x devdocs-lookup for a manual search"
+                cpp-devdocs--request-count))
+   (t nil)))
+
 (defun cpp-devdocs--std-type-p (info position)
   "Return non-nil when the type in INFO is known to be a standard library one.
 `:namespace' settles the question when clangd spelled one: only `std' counts,
@@ -828,8 +917,7 @@ type where the declaration spells it, which is where clangd writes
      ((equal namespace "std") t)
      (namespace nil)
      ((plist-get info :qualified) t)
-     (cpp-devdocs--lsp-error
-      (user-error "clangd request failed: %s" cpp-devdocs--lsp-error))
+     ((cpp-devdocs--stopped-p) nil)
      (t (let ((token (or (plist-get info :raw-head) (plist-get info :name))))
           (seq-some (lambda (pos)
                       (let ((owner (cpp-devdocs--hover-owner (cpp-devdocs--hover pos))))
@@ -849,6 +937,9 @@ an article signals `user-error' instead of trying another name."
         (user-error "clangd reports type `%s' here; no local DevDocs article for it"
                     name))
        ((not (cpp-devdocs--std-type-p info position))
+        ;; A type that could not be confirmed because the requests ran out is
+        ;; not the same as one clangd says is not standard.
+        (cpp-devdocs--report-stopped)
         (user-error "clangd reports type `%s' here, which is not a standard library type"
                     name))
        (t name)))))
@@ -880,7 +971,7 @@ declaration is only consulted for a receiver that is a variable on its own."
      (let ((chain-type (and receiver-pos
                             (not (cpp-devdocs--plain-receiver-p receiver-pos))
                             (cpp-devdocs--chain-type
-                             (cpp-devdocs--receiver-chain receiver-pos) operator))))
+                             (cpp-devdocs--receiver-chain receiver-pos)))))
        (and chain-type
             (cpp-devdocs--type-container chain-type receiver-pos)))
      (and receiver-pos (null method)
@@ -997,13 +1088,8 @@ workspace is running."
                                     (if method (concat "::" method) ""))))
                  (entry (and name (cpp-devdocs--entry name))))
       (unless container
-        (cond
-         (cpp-devdocs--lsp-error
-          (user-error "clangd request failed: %s" cpp-devdocs--lsp-error))
-         (cpp-devdocs--budget-exceeded
-          (user-error "Gave up after %d requests without a settled type; use M-x devdocs-lookup for a manual search"
-                      cpp-devdocs--request-count))
-         (t (user-error "clangd found no documented standard type here; use M-x devdocs-lookup for a manual search"))))
+        (cpp-devdocs--report-stopped)
+        (user-error "clangd found no documented standard type here; use M-x devdocs-lookup for a manual search"))
       (unless entry
         (setq entry (cpp-devdocs--entry (concat "std::" container)))
         (unless entry
