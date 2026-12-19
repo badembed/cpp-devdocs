@@ -214,6 +214,11 @@ An unexpected prompt fails the test with the candidates it offered."
  "obj.x." nil "std::stack")
 
 (cpp-devdocs-integration--test
+ cpp-devdocs-it-implicit-class-namespace
+ "#include <stack>\n#include <vector>\nstruct S { std::vector<int> x; };\nnamespace b {\nstruct S { std::stack<int> x; };\nvoid f()\n{\n  S obj;\n  obj.x.\n}\n}\n"
+ "obj.x." nil "std::stack")
+
+(cpp-devdocs-integration--test
  cpp-devdocs-it-pointer-chain
  "#include <stack>\nstruct S { std::stack<int> x; };\nvoid f()\n{\n  S* p = nullptr;\n  p->x.\n}\n"
  "p->x." nil "std::stack")

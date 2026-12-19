@@ -661,6 +661,40 @@ spelled after the variable, not before it."
                   "obj.x.")))
     (should (equal (plist-get result :name) "std::stack"))))
 
+(ert-deftest cpp-devdocs-test-unqualified-class-in-enclosing-namespace ()
+  "An unqualified `S' inside `namespace b' means `b::S', not the global `S'."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("obj" . "S obj;") . ,cpp-devdocs-test--hover-var-s)
+                      (("x" . "struct S { std::stack<int> x; };")
+                       . ,cpp-devdocs-test--hover-field-stack)
+                      (("x" . "struct S { std::vector<int> x; };")
+                       . ,cpp-devdocs-test--hover-field-vector))
+                  (concat "struct S { std::vector<int> x; };\n"
+                          "namespace b {\n"
+                          "struct S { std::stack<int> x; };\n"
+                          "void f()\n{\n  S obj;\n  obj.x.\n}\n}\n")
+                  "obj.x.")))
+    (should (equal (plist-get result :name) "std::stack"))))
+
+(ert-deftest cpp-devdocs-test-using-declaration-leaves-class-unknown ()
+  "`using b::S;' makes an unqualified `S' uncertain, so the class is not guessed."
+  (let ((result (cpp-devdocs-test--lookup
+                    `((("obj" . "S obj;") . ,cpp-devdocs-test--hover-var-s)
+                      (("x" . "struct S { std::stack<int> x; };")
+                       . ,cpp-devdocs-test--hover-field-stack)
+                      (("x" . "struct S { std::vector<int> x; };")
+                       . ,cpp-devdocs-test--hover-field-vector))
+                  (concat "namespace b {\n"
+                          "struct S { std::stack<int> x; };\n"
+                          "}\n"
+                          "struct S { std::vector<int> x; };\n"
+                          "using b::S;\n"
+                          "void f()\n{\n  S obj;\n  obj.x.\n}\n")
+                  "obj.x.")))
+    (should-not (plist-get result :name))
+    (should (string-match-p "no documented standard type"
+                            (or (plist-get result :error) "")))))
+
 (ert-deftest cpp-devdocs-test-pointer-chain ()
   "`p->x.' resolves the field through the arrow, pointer included."
   (let ((result (cpp-devdocs-test--lookup
@@ -790,6 +824,58 @@ even when `lsp-response-timeout' tells lsp-mode to wait for ever."
       (should (string-match-p "Gave up" (or (plist-get result :error) "")))
       ;; The user's setting is untouched.
       (should (null lsp-response-timeout)))))
+
+(ert-deftest cpp-devdocs-test-timed-out-request-returns-nothing ()
+  "A request the budget cuts returns nil and marks the budget as spent.
+`lsp-request' and `lsp-get' are the real ones here: only the asynchronous
+send is replaced by one that never calls back, as an unresponsive server
+would, so the value the timeout handler produces is what `lsp-get' sees."
+  (skip-unless (require 'lsp-mode nil t))
+  (let ((lsp-response-timeout nil)
+        (cpp-devdocs--request-limit nil)
+        (cpp-devdocs--request-count 0)
+        (cpp-devdocs--deadline (+ (float-time) 0.2))
+        (cpp-devdocs--budget-exceeded nil)
+        (cpp-devdocs--lsp-error nil)
+        (started (float-time)))
+    (cl-letf (((symbol-function 'lsp-request-async) (lambda (&rest _) nil)))
+      (should (null (cpp-devdocs--request "textDocument/hover" nil)))
+      (should (eq cpp-devdocs--budget-exceeded t))
+      (should (null cpp-devdocs--lsp-error))
+      (should (< (- (float-time) started) 1.0)))))
+
+(ert-deftest cpp-devdocs-test-unanswered-request-reports-gave-up ()
+  "An unanswered server costs the budget: the command gives up and says so.
+The value a cut-short request returns must not reach `lsp-get', which
+rejects anything but a hash table."
+  (skip-unless (require 'lsp-mode nil t))
+  (cpp-devdocs-test--with-dataset
+    (with-temp-buffer
+      (c++-mode)
+      (insert "void f()\n{\n  std::vector<int> v;\n  v.\n}\n")
+      (setq-local lsp-mode t)
+      (goto-char (point-max))
+      (let ((lsp-response-timeout nil)
+            (cpp-devdocs-time-budget 0.2)
+            (started (float-time))
+            (outcome nil))
+        (save-window-excursion
+          (cl-letf (((symbol-function 'lsp-request-async) (lambda (&rest _) nil))
+                    ((symbol-function 'lsp--text-document-position-params)
+                     (lambda () (list :position (list :point (point)))))
+                    ((symbol-function 'completing-read)
+                     (lambda (&rest _) (ert-fail "unexpected completing-read")))
+                    ((symbol-function 'devdocs--render)
+                     (lambda (_entry) (generate-new-buffer " *cpp-devdocs-render*")))
+                    ((symbol-function 'display-buffer) (lambda (&rest _) nil)))
+            (setq outcome
+                  (condition-case err
+                      (progn (cpp-devdocs-at-point) :opened)
+                    (user-error (error-message-string err))
+                    (error (format "unexpected: %S" err))))))
+        (should (string-match-p "Gave up" (format "%s" outcome)))
+        (should (< (- (float-time) started) 1.0))
+        (should (null lsp-response-timeout))))))
 
 (ert-deftest cpp-devdocs-test-completion-empty-labels ()
   (skip-unless (require 'lsp-mode nil t))

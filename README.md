@@ -107,8 +107,11 @@ first type clangd actually reports:
    `obj` and the declaration of the field `x` in the definition of that class
    when the class is defined in the same buffer, each step using its own `.`
    or `->` operator.  The definition is taken only when exactly one matches:
-   `b::S obj;` looks at `struct S` inside `namespace b`, and two definitions
-   with an unqualified `S` leave the question open instead of picking one;
+   `b::S obj;` looks at `struct S` inside `namespace b`, and an unqualified
+   `S` is looked up where it is written — `S obj;` inside `namespace b` means
+   the `b::S` declared around it, not the global `struct S`.  A tie between
+   candidates, or a `using b::S;` declaration that can point the name at
+   another class, leaves the question open instead of picking one;
 5. **member completion matching** — only when no declaration is reachable
    (e.g. a field of a class defined in a header).  clangd's completion labels
    are compared against the member lists of the installed container articles
@@ -219,7 +222,7 @@ about 180 ms once, and is excluded from the averages above).
 Unit tests need neither clangd nor an installed dataset: they build a small
 dataset in a temporary directory, feed recorded clangd payloads through an
 `lsp-request` stand-in and check the whole resolution chain, the request
-counts and the index cache (53 tests, about 2.5 s).
+counts and the index cache (64 tests, about 3 s).
 
 ```sh
 emacs --batch -Q -L . -L test \
@@ -233,7 +236,7 @@ which `devdocs` is loaded.  The `devdocs` package itself must be installed,
 as it is a declared dependency.
 
 `test/cpp-devdocs-integration-test.el` drives a real clangd over temporary
-projects (one startup per case, about 15 seconds for the 21 cases) and waits
+projects (one startup per case, about 18 seconds for the 25 cases) and waits
 for clangd to answer instead of sleeping.  It is opt-in:
 
 ```sh

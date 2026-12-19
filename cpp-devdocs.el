@@ -324,18 +324,19 @@ hundred of those timeouts; the request and time budgets are what bound it."
     nil)
    (t
     (setq cpp-devdocs--request-count (1+ cpp-devdocs--request-count))
-    (let ((bound (cpp-devdocs--request-timeout))
-          (stopped nil))
+    (let ((bound (cpp-devdocs--request-timeout)))
       (condition-case err
           (if bound
               ;; `lsp-request' waits synchronously for the server; the timer
               ;; cuts that wait when the command's budget runs out, so an
               ;; unresponsive clangd cannot hold Emacs longer than the budget.
-              (with-timeout (bound (setq stopped t))
+              ;; The timeout branch marks the budget and answers nothing: its
+              ;; value is what the caller would otherwise hand to `lsp-get'.
+              (with-timeout (bound (setq cpp-devdocs--budget-exceeded t) nil)
                 (lsp-request method params))
             (lsp-request method params))
         (error
-         (if (or stopped
+         (if (or cpp-devdocs--budget-exceeded
                  (and cpp-devdocs--deadline
                       (<= cpp-devdocs--deadline (float-time))))
              (setq cpp-devdocs--budget-exceeded t)
@@ -671,29 +672,65 @@ never waits for one."
                (t (forward-char 1))))))
         bodies))))
 
-(defun cpp-devdocs--class-body (class namespace)
-  "Return the (OPEN . CLOSE) positions of the body of CLASS in this buffer.
-NAMESPACE is the namespace the type was written with, or nil when it was
-unqualified.  Only a definition whose enclosing namespaces match is taken,
-and only when it is the single one: two classes of the same name would
-otherwise be guessed between, so an uncertain search returns nil."
-  (let* ((bodies (cpp-devdocs--class-bodies class))
-         (wanted (and namespace (split-string namespace "::" t)))
-         (matching
-          (cl-remove-if-not
-           (lambda (candidate)
-             (equal (nth 1 candidate) wanted))
-           bodies)))
-    (when (= 1 (length matching))
-      (car (car matching)))))
+(defun cpp-devdocs--using-declaration-p (class)
+  "Return non-nil when this buffer declares `using NS::CLASS'.
+Such a declaration lets an unqualified CLASS name a class defined elsewhere,
+which the search in `cpp-devdocs--class-body' does not follow."
+  (save-excursion
+    (goto-char (point-min))
+    (re-search-forward
+     (concat "\\_<using[ \t\n]+[A-Za-z_][A-Za-z0-9_:]*::"
+             (regexp-quote class) "\\_>")
+     nil t)))
 
-(defun cpp-devdocs--field-type (class namespace member operator)
+(defun cpp-devdocs--class-body (class namespace &optional position)
+  "Return the (OPEN . CLOSE) positions of the body of CLASS in this buffer.
+NAMESPACE is the namespace the type was written with, or nil when the name
+is unqualified; POSITION is where the type is written.  A qualified name
+picks the definition in that namespace.  An unqualified one is looked up the
+way C++ does, among the definitions whose braces also enclose POSITION: the
+innermost one wins and a tie is not guessed between.  `using ...::CLASS'
+would point the name at another class, so an unqualified name is not
+resolved at all then.  Only a single candidate is ever returned, so an
+uncertain search gives nothing."
+  (let ((bodies (cpp-devdocs--class-bodies class)))
+    (cond
+     ((null class) nil)
+     (namespace
+      (let ((wanted (split-string namespace "::" t)))
+        (let ((matching
+               (cl-remove-if-not
+                (lambda (candidate)
+                  (equal (nth 1 candidate) wanted))
+                bodies)))
+          (when (= 1 (length matching))
+            (car (car matching))))))
+     ((cpp-devdocs--using-declaration-p class) nil)
+     (t
+      (let* ((scope (cpp-devdocs--block-chain (or position (point))))
+             (visible
+              (delq nil
+                    (mapcar (lambda (candidate)
+                              (let ((chain (cpp-devdocs--block-chain
+                                            (car (car candidate)))))
+                                (and (cpp-devdocs--visible-p chain scope)
+                                     (cons (car candidate) (length chain)))))
+                            bodies)))
+             (depth (apply #'max 0 (mapcar #'cdr visible)))
+             (deepest (cl-remove-if-not
+                       (lambda (candidate)
+                         (= (cdr candidate) depth))
+                       visible)))
+        (when (= 1 (length deepest))
+          (car (car deepest))))))))
+
+(defun cpp-devdocs--field-type (class namespace member operator &optional position)
   "Return the type of MEMBER in the definition of CLASS, or nil.
-NAMESPACE tells which definition of CLASS is meant, OPERATOR is the access
-operator used with MEMBER.  The candidate must be a field of that class and
-is confirmed by its own hover, so a local variable of the same name inside a
-method body is not taken for the field."
-  (when-let* ((body (cpp-devdocs--class-body class namespace)))
+NAMESPACE tells which definition of CLASS is meant, POSITION where the type
+is written and OPERATOR the access operator used with MEMBER.  The candidate
+must be a field of that class and is confirmed by its own hover, so a local
+variable of the same name inside a method body is not taken for the field."
+  (when-let* ((body (cpp-devdocs--class-body class namespace position)))
     (save-excursion
       (goto-char (car body))
       (let (found)
@@ -734,7 +771,8 @@ be defined in this buffer; each access uses its own `.` or `->' operator."
                       (plist-get info :name)
                       (plist-get info :namespace)
                       (car (car member))
-                      (cdr member)))))
+                      (cdr member)
+                      decl))))
       info)))
 
 (defun cpp-devdocs--member-at-point ()
