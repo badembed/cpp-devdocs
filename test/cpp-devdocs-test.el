@@ -128,6 +128,12 @@
 (defvar cpp-devdocs-test--completion nil
   "Labels the stand-in returns for a completion request, or nil.")
 
+(defvar cpp-devdocs-test--definition nil
+  "Text starting at the definition, or nil to model a self-definition.")
+
+(defvar cpp-devdocs-test--symbols nil
+  "Response to clangd's symbolInfo request.")
+
 (defvar cpp-devdocs-test--prompt 'fail
   "What `completing-read' does inside `cpp-devdocs-test--lookup'.
 `fail' means no prompt is expected; a function is called with the prompt and
@@ -166,6 +172,15 @@ Requests are recorded in `cpp-devdocs-test--requests'."
     (push (list method params) cpp-devdocs-test--requests)
     (when cpp-devdocs-test--delay (sleep-for cpp-devdocs-test--delay))
     (pcase method
+      ("textDocument/symbolInfo" cpp-devdocs-test--symbols)
+      ("textDocument/definition"
+       (let ((pos (if cpp-devdocs-test--definition
+                      (save-excursion
+                        (goto-char (point-min))
+                        (search-forward cpp-devdocs-test--definition)
+                        (match-beginning 0))
+                    (plist-get (plist-get params :position) :point))))
+         (vector (list :uri "file:///test.cpp" :range (list :start (list :point pos))))))
       ("textDocument/hover"
        (save-excursion
          (goto-char (plist-get (plist-get params :position) :point))
@@ -200,7 +215,10 @@ the test."
                      ((symbol-function 'lsp-get)
                       (lambda (from key) (and (consp from) (plist-get from key))))
                      ((symbol-function 'lsp--text-document-position-params)
-                      (lambda () (list :position (list :point (point)))))
+                      (lambda () (list :textDocument '(:uri "file:///test.cpp")
+                                       :position (list :point (point)))))
+                     ((symbol-function 'lsp--position-to-point)
+                      (lambda (pos) (plist-get pos :point)))
                      ((symbol-function 'completing-read)
                       (lambda (prompt choices &rest _)
                         (if (eq cpp-devdocs-test--prompt 'fail)
@@ -911,7 +929,8 @@ of conflicting with it, so the code is valid and the field is `b::S's."
 
 (ert-deftest cpp-devdocs-test-priority-queue-using-namespace ()
   "Only the type at the declaration identifies the standard namespace."
-  (let* ((var "### variable `bheap`\nType: `priority_queue<int>`\n")
+  (let* ((cpp-devdocs-test--definition "bheap;")
+         (var "### variable `bheap`\nType: `priority_queue<int>`\n")
          (result (cpp-devdocs-test--lookup
                   `((("empty" . "bheap.empty()")
                      . "### instance-method `empty`\n// In priority_queue<int, vector<int>, less<int>>\n")
@@ -925,6 +944,40 @@ of conflicting with it, so the code is valid and the field is `b::S's."
     (should (equal (plist-get result :name) "std::priority_queue::empty"))))
 
 ;;; Request economy
+
+(ert-deftest cpp-devdocs-test-symbol-owner-takes-precedence ()
+  "A local vector and std::vector can have indistinguishable method hovers."
+  (dolist (scope '("std::vector::" "vector::" "my::vector::"))
+    (let* ((cpp-devdocs-test--symbols (vector (list :name "empty" :containerName scope)))
+           (result (cpp-devdocs-test--lookup
+                    '((("empty" . "v.empty();") .
+                       "### instance-method `empty`\n// In vector\n"))
+                    "void f() {\n  v.empty();\n}" "v.emp")))
+      (if (equal scope "std::vector::")
+          (should (equal (plist-get result :name) "std::vector::empty"))
+        (should (string-match-p "not a standard library type" (plist-get result :error))))
+      (should (equal (mapcar #'car (reverse (plist-get result :requests)))
+                     '("textDocument/hover" "textDocument/symbolInfo"))))))
+
+(ert-deftest cpp-devdocs-test-local-target ()
+  "Reject external and ambiguous locations.  Accept a local LocationLink."
+  (with-temp-buffer
+    (let* ((here '(:uri "file:///test.cpp" :range (:start (:point 1))))
+           (away '(:uri "file:///header.h" :range (:start (:point 1))))
+           (link '(:targetUri "file:///test.cpp" :targetSelectionRange (:start (:point 1))))
+           (reply nil))
+      (cl-letf (((symbol-function 'cpp-devdocs--request) (lambda (&rest _) reply))
+                ((symbol-function 'lsp--text-document-position-params)
+                 (lambda () '(:textDocument (:uri "file:///test.cpp"))))
+                ((symbol-function 'lsp-get) #'plist-get)
+                ((symbol-function 'lsp--position-to-point)
+                 (lambda (pos) (plist-get pos :point))))
+        (dolist (value (list nil [] away (vector away) (vector here away)))
+          (setq reply value)
+          (should-not (cpp-devdocs--local-target "textDocument/definition" 1)))
+        (dolist (value (list here (vector here) (list here) (vector link)))
+          (setq reply value)
+          (should (= 1 (cpp-devdocs--local-target "textDocument/definition" 1))))))))
 
 (ert-deftest cpp-devdocs-test-one-hover-per-position ()
   "D1: a successful declaration hover is asked once, not twice."

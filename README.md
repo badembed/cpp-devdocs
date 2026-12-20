@@ -85,48 +85,35 @@ the author uses (and for rebinding the keys elsewhere).
 
 ## How the type is resolved
 
-The command walks a chain of sources, strongest first, and works with the
-first type clangd actually reports:
+The command asks clangd for the type at point. The lookup order depends on
+how much of the expression clangd can parse.
 
-1. **hover on the member** — an `instance-method` hover names the owning class
-   in its `// In vector<int>` line and marks a standard library type with
-   `provided by \`<vector>\``;
-2. **hover on the receiver** — only useful once the member access is complete,
-   e.g. `que.pu`, because clangd has no AST node at a bare dot;
-3. **hover at the receiver's declaration** — this is what makes `que.` work.
-   Inside an unfinished member access clangd answers *nothing*, but at the
-   declaration it gives `Type: \`priority_queue<Node *>\``, with `auto` and
-   `using` aliases already expanded.  The nearest declaration that C++ name
-   lookup would pick is used: occurrences in closed sibling blocks, comments,
-   strings and after `.`/`->`/`::` are skipped, while function parameters count
-   as visible.  Every candidate is confirmed by its own hover.  This step only
-   runs for a receiver that is a variable on its own — `obj.x.`, `a[i].` and
-   `f(x).` are not looked up by name, because the name would find an unrelated
-   variable;
-4. **the receiver's member chain** — `obj.x.` resolves through the type of
-   `obj` and the declaration of the field `x` in the definition of that class
-   when the class is defined in the same buffer, each step using its own `.`
-   or `->` operator and the scope where its own type is written, so
-   `obj.inner.x.` follows `Inner` inside the class that named it.  The
-   definition is taken only when exactly one matches: `b::S obj;` looks at
-   `struct S` inside `namespace b`, and an unqualified `S` is looked up where
-   it is written — `S obj;` inside `namespace b` means the `b::S` declared
-   around it, not the global `struct S`.  A `using b::S;` in an enclosing
-   scope, written before the type and outside comments and strings, settles
-   the name as that class (inside a function it hides the global class, which
-   is valid C++; at namespace scope next to a `struct S` it is ill-formed and
-   settles nothing).  Everything else that leaves the name uncertain — a tie
-   between definitions, a conflicting `using`, or a `namespace b` reopened in
-   another block around the use — is ambiguity rather than missing
-   information: the command opens nothing rather than a foreign type and does
-   not fall through to member completions;
-5. **member completion matching** — only when no declaration is reachable
-   (e.g. a field of a class defined in a header; the lookup must have said
-   that the buffer knows nothing about the class name, not that it is
-   ambiguous).  clangd's completion labels are compared against the member
-   lists of the installed container articles (Jaccard score).  Two candidates
-   closer than 0.05 to the best score (which must be above 0.45) make the
-   command ask instead of guessing, and a cancelled prompt opens nothing.
+1. **Completed method calls.** For an `instance-method` hover, the command
+   requests `textDocument/symbolInfo`. Its `containerName` distinguishes
+   `std::vector::` from a user-defined `vector::`, even if hover just says
+   `// In vector<int>`. This works on fields, iterators, subscripts and
+   function results such as `s.q.empty()`, `it->empty()`, `a[0].empty()` and
+   `makeQueue().empty()`. If clangd returns no owner, the command checks
+   the method and receiver hovers.
+2. **Variables and fields.** Hover gives the declared type. When clangd
+   omits the namespace under `using namespace std;`, the command follows
+   `textDocument/definition` to the variable in the current buffer and
+   checks the type written there. This avoids walking past a shadowing
+   declaration or spending the request budget on previous uses of a name.
+3. **Unfinished expressions.** At a bare dot such as `que.`, clangd often
+   has no syntax tree for the expression. For a simple variable the command
+   searches visible occurrences backwards and checks each candidate with
+   hover. It skips comments, strings, closed sibling blocks and member names.
+4. **Member chains.** For `obj.inner.x.` the command follows the fields of
+   the class defined in the current buffer. It asks `textDocument/typeDefinition`
+   for each local class body, including nested classes. If no local target
+   is available, it checks the class name, scope and visible `using`
+   declarations. Ambiguous names stop the lookup before completion matching.
+5. **Member completions.** When no declaration is reachable, the command
+   compares clangd's completion labels with the member lists of the installed
+   container articles using the Jaccard score. The best score must exceed
+   0.45. If two candidates are within 0.05 of the best score, the command
+   asks you to choose. Cancelling opens nothing.
 
 Three rules keep the chain honest:
 
@@ -139,8 +126,8 @@ Three rules keep the chain honest:
   so `my::vector` is refused instead of opening `std::vector`.  Under
   `using namespace std;` clangd writes `Type: \`stack<int>\`` with no
   namespace; the type is then confirmed by hovering its spelling inside the
-  declaration (`auto v = vector<int>{}` included), where clangd answers
-  `provided by <stack>` for standard types.  A local `struct vector` has no
+  declaration (`auto v = vector<int>{}` included), where clangd can
+  supply the namespace or the providing header.  A local `struct vector` has no
   such mark and is refused.
 * **Requests are bounded.**  Each position is hovered at most once per command
   (a nil answer is remembered too), and `cpp-devdocs-max-requests` /
@@ -164,7 +151,7 @@ Type aliases are mapped to their article: `std::string::find` lives under
 resolved through clangd's `(aka …)` hint and a hover on the alias name, so
 `using Q = std::stack<int>; Q x; x.` works without a prompt.  An alias of an
 unqualified name (`using Vec = vector<int>;` under `using namespace std;`)
-stays unresolved, because clangd gives no evidence that it is standard.
+can remain unresolved on a bare variable when clangd omits the namespace.
 
 ## The article index
 
@@ -187,8 +174,9 @@ time, so changing them affects an already warm index.
 
 ## Measurements
 
-Same machine (Apple clangd 21.0.0, Emacs 31.1), same installed dataset
-(`~/.emacs.d/devdocs`, 6588 articles), `b06ca91` vs this version:
+Historical measurements of the index and request cache, taken before the
+qualified method lookup changes (Apple clangd 21.0.0, Emacs 31.1, 6588
+articles). The baseline is `b06ca91`.
 
 | what | before | after |
 | --- | --- | --- |
@@ -213,15 +201,16 @@ about 180 ms once, and is excluded from the averages above).
   type; `M-x devdocs-lookup` remains the manual fallback.
 * A compound receiver resolves through the member chain only when the class
   definition is in the same buffer; otherwise `foo().` and `a[i].` end in a
-  refusal or in the completion prompt instead of a guess.  Typing one more
-  character (`foo().p`) makes hover work again.
+  refusal or in the completion prompt instead of a guess.  A complete method name lets clangd
+  identify the owner directly.
 * A pointer member access only resolves through `->`; `p.` on a pointer is
   rejected rather than treated as the pointee (clangd would not compile it
   either).
 * `std::vector<int>::iterator` and other member types are not the container:
   they are skipped instead of being reported as `vector`.
-* An alias of an unqualified type name is not confirmed as standard (see
-  above); qualify the alias target with `std::`.
+* If clangd omits the namespace and a declaration such as `auto q = make();`
+  contains no type name, a lookup on `q` alone can fail. Try the method name
+  in `q.empty()` or qualify the declared type with `std::`.
 * `cpp-devdocs-containers` only matters for the completion step; hover answers
   are accepted for any documented type, whether or not it is listed there.
 * C++ only, and the buffer must have a live clangd workspace.
@@ -231,7 +220,7 @@ about 180 ms once, and is excluded from the averages above).
 Unit tests need neither clangd nor an installed dataset: they build a small
 dataset in a temporary directory, feed recorded clangd payloads through an
 `lsp-request` stand-in and check the whole resolution chain, the request
-counts and the index cache (70 tests, about 3 s).
+counts and the index cache.
 
 ```sh
 emacs --batch -Q -L . -L test \
@@ -245,7 +234,7 @@ which `devdocs` is loaded.  The `devdocs` package itself must be installed,
 as it is a declared dependency.
 
 `test/cpp-devdocs-integration-test.el` drives a real clangd over temporary
-projects (one startup per case, about 20 seconds for the 28 cases) and waits
+projects (one startup per case) and waits
 for clangd to answer instead of sleeping.  It is opt-in:
 
 ```sh

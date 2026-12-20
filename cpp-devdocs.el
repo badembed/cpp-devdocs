@@ -15,8 +15,8 @@
 ;;
 ;; The lookup runs a chain of increasingly weaker sources:
 ;;
-;;   1. `textDocument/hover' on the member: its `// In X<...>' line names the
-;;      owning class, and `provided by <header>' marks a standard library type;
+;;   1. clangd's `textDocument/symbolInfo' on the member identifies its
+;;      owning class even when hover omits the namespace;
 ;;   2. `textDocument/hover' on the receiver, once the member access is
 ;;      syntactically complete (e.g. `que.pu');
 ;;   3. `textDocument/hover' at the receiver's declaration — clangd spells out
@@ -30,7 +30,7 @@
 ;;
 ;; The command is bounded: `cpp-devdocs-max-requests' and
 ;; `cpp-devdocs-time-budget' stop a lookup that would otherwise keep Emacs
-;; blocked in synchronous LSP requests, and a position is asked at most once
+;; blocked in synchronous LSP requests, and a position is hovered at most once
 ;; per command.
 ;;
 ;; See `cpp-devdocs-setup' for the entry point and README.md for the
@@ -51,6 +51,7 @@
 (declare-function lsp-get "lsp-protocol" (from key))
 (declare-function lsp-request "lsp-mode" (method params &rest args))
 (declare-function lsp--text-document-position-params "lsp-mode" ())
+(declare-function lsp--position-to-point "lsp-mode" (position))
 (declare-function lsp-completion-list? "lsp-mode" (list))
 (declare-function lsp:completion-list-items "lsp-mode" (list))
 (declare-function lsp:completion-item-label "lsp-mode" (item))
@@ -343,6 +344,38 @@ hundred of those timeouts; the request and time budgets are what bound it."
            (setq cpp-devdocs--lsp-error (error-message-string err)))
          nil))))))
 
+(defun cpp-devdocs--local-target (method position)
+  "Return the unique target of METHOD at POSITION in the current document.
+Never interpret offsets from a header as positions in the current buffer."
+  (save-excursion
+    (goto-char position)
+    (let* ((params (lsp--text-document-position-params))
+           (uri (plist-get (plist-get params :textDocument) :uri))
+           (reply (and uri (cpp-devdocs--request method params)))
+           (target (cond ((or (hash-table-p reply) (keywordp (car-safe reply))) reply)
+                         ((length= reply 1) (elt reply 0)))))
+      (when-let* ((loc target)
+                  (file (or (lsp-get loc :uri) (lsp-get loc :targetUri)))
+                  (_ (equal uri file))
+                  (range (or (lsp-get loc :range) (lsp-get loc :targetSelectionRange)))
+                  (start (lsp-get range :start)))
+        (lsp--position-to-point start)))))
+
+(defun cpp-devdocs--method-owner (method position)
+  "Ask clangd for the qualified owner of METHOD at POSITION.
+An empty namespace denotes a known global class, distinct from a missing
+answer.  In particular, `vector::' is never evidence for `std::vector::'."
+  (save-excursion
+    (goto-char position)
+    (let* ((symbols (cpp-devdocs--request "textDocument/symbolInfo"
+                                          (lsp--text-document-position-params)))
+           (symbol (and (length= symbols 1) (elt symbols 0)))
+           (scope (and symbol (equal method (lsp-get symbol :name))
+                       (lsp-get symbol :containerName))))
+      (when (and scope (string-match "\\`\\(.*::\\)?\\([[:alnum:]_]+\\)::\\'" scope))
+        (list :name (match-string 2 scope)
+              :namespace (string-remove-suffix "::" (or (match-string 1 scope) "")))))))
+
 (defun cpp-devdocs--hover-uncached (position)
   "Ask clangd for the hover text at POSITION."
   (save-excursion
@@ -550,7 +583,7 @@ standard name."
   "Return the access operator that ends right before POSITION, or nil."
   (save-excursion
     (goto-char position)
-    (skip-chars-backward " \t")
+    (forward-comment (- (point)))
     (cond ((and (eq (char-before) ?>) (eq (char-before (1- (point))) ?-)) "->")
           ((eq (char-before) ?.) ".")
           (t nil))))
@@ -560,9 +593,9 @@ standard name."
   (when operator
     (save-excursion
       (goto-char position)
-      (skip-chars-backward " \t")
+      (forward-comment (- (point)))
       (backward-char (if (equal operator "->") 2 1))
-      (skip-chars-backward " \t")
+      (forward-comment (- (point)))
       (when-let* ((bounds (bounds-of-thing-at-point 'symbol)))
         (car bounds)))))
 
@@ -573,7 +606,7 @@ standard name."
       (goto-char position)
       (when-let* ((bounds (bounds-of-thing-at-point 'symbol)))
         (goto-char (cdr bounds))
-        (skip-chars-forward " \t")
+        (forward-comment (point-max))
         (cond ((looking-at "->") "->")
               ((eq (char-after) ?.) ".")
               (t nil))))))
@@ -596,10 +629,10 @@ variable, so they are not resolved through a declaration."
       (goto-char position)
       (when-let* ((bounds (bounds-of-thing-at-point 'symbol)))
         (let ((before (progn (goto-char (car bounds))
-                             (skip-chars-backward " \t")
+                             (forward-comment (- (point)))
                              (char-before)))
               (after (progn (goto-char (cdr bounds))
-                            (skip-chars-forward " \t")
+                            (forward-comment (point-max))
                             (if (looking-at "->") ?. (char-after)))))
           (and (eq after ?.)
                (not (memq before '(?. ?> ?: ?\] ?\))))))))))
@@ -798,6 +831,19 @@ is ever returned."
                  ((= 1 (length deepest)) (car (car deepest)))
                  (t 'ambiguous)))))))))))))
 
+(defun cpp-devdocs--type-body (position)
+  "Find the local class body clangd identifies for the variable at POSITION.
+This also works for nested types like b::Outer::Inner whose qualified
+names the simple container parser intentionally does not accept."
+  (when-let* ((at position)
+              (target (cpp-devdocs--local-target "textDocument/typeDefinition" at)))
+    (save-excursion
+      (goto-char target)
+      (when (looking-at "[[:alnum:]_]+\\_>[ \t\n]*\\(?:final[ \t\n]+\\)?{")
+        (let* ((open (1- (match-end 0)))
+               (close (ignore-errors (scan-sexps open 1))))
+          (and close (cons open close)))))))
+
 (defun cpp-devdocs--field-type (class namespace member operator &optional position)
   "Return the type of MEMBER in the definition of CLASS, or nil.
 NAMESPACE tells which definition of CLASS is meant, POSITION where the type
@@ -805,7 +851,9 @@ is written and OPERATOR the access operator used with MEMBER.  `ambiguous'
 when the definition of CLASS itself is.  The candidate must be a field of
 that class and is confirmed by its own hover, so a local variable of the same
 name inside a method body is not taken for the field."
-  (let ((body (cpp-devdocs--class-body class namespace position)))
+  (let ((body (or (cpp-devdocs--type-body position)
+                  (and class (cpp-devdocs--class-body class namespace position))))
+        (case-fold-search nil))
     (cond
      ((eq body 'ambiguous) 'ambiguous)
      (body
@@ -826,7 +874,10 @@ name inside a method body is not taken for the field."
                     (when (and header
                                (eq (car header) 'field)
                                (equal (cdr header) member))
-                      (setq found (cpp-devdocs--hover-type hover operator start))))))))
+                      ;; Keep the location even when the field's type is
+                      ;; too complex to parse.  The next step can ask clangd.
+                      (setq found (or (cpp-devdocs--hover-type hover operator start)
+                                      (list :at start)))))))))
           found))))))
 
 (defun cpp-devdocs--chain-type (chain)
@@ -842,10 +893,11 @@ be defined in this buffer; each access uses its own `.` or `->' operator.
            (decl (and (cpp-devdocs--plain-receiver-p base-pos)
                       (cpp-devdocs--declaration-position name base-pos)))
            (info (and decl
-                      (cpp-devdocs--hover-type (cpp-devdocs--hover decl)
-                                               (cdr base) decl))))
+                      (or (cpp-devdocs--hover-type (cpp-devdocs--hover decl)
+                                                   (cdr base) decl)
+                          (list :at decl)))))
       (dolist (member (cdr chain))
-        (when (and info (not (eq info 'ambiguous)) (plist-get info :name))
+        (when (and info (not (eq info 'ambiguous)))
           (setq info (cpp-devdocs--field-type
                       (plist-get info :name)
                       (plist-get info :namespace)
@@ -926,7 +978,7 @@ A `>' that closes a template argument list (`std::vector<int> x') is not an
 arrow, so the two characters are checked together."
   (save-excursion
     (goto-char position)
-    (skip-chars-backward " \t")
+    (forward-comment (- (point)))
     (cond ((eq (char-before) ?.) t)
           ((and (eq (char-before) ?>) (eq (char-before (1- (point))) ?-)) t)
           ((and (eq (char-before) ?:) (eq (char-before (1- (point))) ?:)) t)
@@ -971,39 +1023,24 @@ pick, whether or not this package has an article for its type."
 (defconst cpp-devdocs--token-window 200
   "How far around a declaration the type it was written with is looked for.")
 
-(defun cpp-devdocs--statement-bounds (position)
-  "Return (START . END) of the declaration around POSITION.
-The declaration is bounded by `;', `{' and `}' so that a type written in an
-initializer (`auto v = vector<int>{}') is inside it while neighbouring
-declarations are not."
+(defun cpp-devdocs--type-token-position (token position)
+  "Find the spelling of TOKEN in the declaration at POSITION.
+Do not take a later parameter or a constructor argument as evidence for
+this variable's type.  For `auto v = vector<int>{}', inspect the type
+immediately following the assignment."
   (save-excursion
     (goto-char position)
-    (let ((end (if (re-search-forward "[;{}]" nil t) (match-beginning 0) (point-max))))
-      (goto-char position)
-      (cons (if (re-search-backward "[;{}]" nil t) (match-end 0) (point-min))
-            end))))
-
-(defun cpp-devdocs--type-token-positions (token position)
-  "Return positions where TOKEN is spelled around the declaration at POSITION.
-The candidates come from the whole declaration, so a type written after the
-variable (`auto v = vector<int>{}') is found as well as one written before
-it.  They are returned nearest-first and at most three of them."
-  (when (and token position)
-    (save-excursion
-      (let* ((bounds (cpp-devdocs--statement-bounds position))
-             (start (max (car bounds) (- position cpp-devdocs--token-window)))
-             (end (min (cdr bounds) (+ position cpp-devdocs--token-window)))
-             (regexp (concat "\\_<" (regexp-quote token) "\\_>"))
-             (found nil))
-        (goto-char position)
-        (while (re-search-backward regexp start t)
-          (push (match-beginning 0) found))
-        (goto-char position)
-        (while (re-search-forward regexp end t)
-          (push (match-beginning 0) found))
-        (seq-take (sort (delete-dups found)
-                        (lambda (a b) (< (abs (- a position)) (abs (- b position)))))
-                  3)))))
+    (let ((case-fold-search nil)
+          (start (max (point-min) (- position cpp-devdocs--token-window)))
+          (type (concat "\\_<" (regexp-quote token) "\\_>")))
+      (when (re-search-backward (concat type "\\|\\_<auto\\_>\\|[;{}]") start t)
+        (cond
+         ((looking-at type) (point))
+         ((looking-at "\\_<auto\\_>")
+          (goto-char position)
+          (when (looking-at (concat "[[:alnum:]_]+[ \t\n]*=[ \t\n]*"
+                                    "\\(?:std::\\)?\\(" type "\\)"))
+            (match-beginning 1))))))))
 
 ;;;; Deciding on the type
 
@@ -1036,21 +1073,16 @@ type where the declaration spells it, which is where clangd writes
      ((plist-get info :qualified) t)
      ((cpp-devdocs--stopped-p) nil)
      (t
-      (let* ((token (or (plist-get info :raw-head) (plist-get info :name)))
-             (variable (and (plist-get info :at)
-                            (cpp-devdocs--plain-receiver-p position)
-                            (cpp-devdocs--receiver-name position)))
-             (positions (cpp-devdocs--type-token-positions token position)))
-        ;; With "using namespace std", clangd may omit the namespace on
-        ;; both the method and the variable.  Find the spelled type, walking
-        ;; past earlier uses of the same variable within the request budget.
-        (while (and variable (not positions) (not (cpp-devdocs--stopped-p))
-                    (setq position (cpp-devdocs--declaration-position variable position)))
-          (setq positions (cpp-devdocs--type-token-positions token position)))
-        (seq-some (lambda (pos)
-                    (let ((owner (cpp-devdocs--hover-owner (cpp-devdocs--hover pos))))
-                      (and owner (plist-get owner :qualified))))
-                  positions))))))
+      ;; A use can be next to an unrelated std::vector or shadow an older
+      ;; declaration.  Only inspect the statement clangd resolves it to.
+      (when-let* ((at position)
+                  (decl (cpp-devdocs--local-target "textDocument/definition" at))
+                  (token (or (plist-get info :raw-head) (plist-get info :name)))
+                  (pos (cpp-devdocs--type-token-position token decl))
+                  (owner (cpp-devdocs--hover-owner (cpp-devdocs--hover pos))))
+        (and (plist-get owner :qualified)
+             (equal (plist-get owner :name) (plist-get info :name))
+             (member (plist-get owner :namespace) '(nil "std"))))))))
 
 (defun cpp-devdocs--type-container (info position)
   "Return the container name documented for type INFO, or nil.
@@ -1074,41 +1106,46 @@ an article signals `user-error' instead of trying another name."
 
 ;;;; Consulting the whole chain
 
+(defun cpp-devdocs--field-container (position)
+  "Return the documented container stored in a field at POSITION.
+For a field without its own type article, keep looking up the enclosing
+member as usual, e.g. `first' on a pair of integers."
+  (when-let* ((hover (and position (cpp-devdocs--hover position)))
+              (_ (eq (car (cpp-devdocs--hover-header hover)) 'field))
+              (field (cpp-devdocs--hover-type hover nil position))
+              (_ (cpp-devdocs--documented-p (plist-get field :name))))
+    (cpp-devdocs--type-container field position)))
+
 (defun cpp-devdocs--container-at-point (method method-pos receiver-pos receiver-name operator)
   "Return the documented container name for the member expression at point.
-Sources are tried in order: the member hover's owner, the receiver hover's
-type, the type at the receiver's declaration, and member completions.  The
-declaration is only consulted for a receiver that is a variable on its own.
+Try clangd's method owner, hover, the declaration and member completions.
 A chain whose class name is ambiguous is an answer in itself: the completions
 are not guessed from then."
   (let* ((hover-pos (or method-pos receiver-pos (point)))
          (hover (cpp-devdocs--hover hover-pos))
-         (receiver-hover (cond ((null receiver-pos) nil)
-                               ((eql receiver-pos hover-pos) hover)
-                               (t (cpp-devdocs--hover receiver-pos))))
+         (owner (and method (eq (car (cpp-devdocs--hover-header hover)) 'instance-method)
+                     (cpp-devdocs--method-owner method method-pos)))
          (chain nil))
     (or
+     (cpp-devdocs--type-container owner nil)
      ;; On a bare variable or type there is no member access to parse.
      (and (not method) (not receiver-pos)
           (cpp-devdocs--type-container
            (or (cpp-devdocs--hover-type hover nil hover-pos)
                (cpp-devdocs--hover-owner hover))
            hover-pos))
-     (when-let* ((owner (and method (cpp-devdocs--hover-owner hover))))
-       ;; clangd can print "// In vector<int>" even for std::vector.
-       ;; Confirm an ambiguous owner against the actual receiver.
-       (let ((receiver (and receiver-pos
-                            (not (plist-get owner :namespace))
-                            (not (plist-get owner :qualified))
-                            (cpp-devdocs--hover-type receiver-hover operator receiver-pos))))
-         (cpp-devdocs--type-container
-          (if (and receiver (equal (plist-get receiver :name) (plist-get owner :name)))
-              receiver
-            owner)
-          nil)))
-     (and receiver-pos
-          (cpp-devdocs--type-container
-           (cpp-devdocs--hover-type receiver-hover operator receiver-pos) receiver-pos))
+     (let* ((fallback (and method (cpp-devdocs--hover-owner hover)))
+            (receiver (and receiver-pos
+                           (cpp-devdocs--hover-type (cpp-devdocs--hover receiver-pos)
+                                                    operator receiver-pos))))
+       (cpp-devdocs--type-container
+        (if (and fallback
+                 (or (plist-get fallback :namespace)
+                     (plist-get fallback :qualified)
+                     (not (equal (plist-get receiver :name) (plist-get fallback :name)))))
+            fallback
+          receiver)
+        nil))
      (let ((decl-pos (and receiver-pos
                           (cpp-devdocs--plain-receiver-p receiver-pos)
                           (cpp-devdocs--declaration-position receiver-name receiver-pos))))
@@ -1230,13 +1267,16 @@ workspace is running."
         (cpp-devdocs--hover-cache (make-hash-table :test 'eql)))
     (pcase-let* ((`(,method ,method-pos ,receiver-pos)
                   (cpp-devdocs--member-at-point))
+                 (field-type (cpp-devdocs--field-container method-pos))
                  (receiver-name (cpp-devdocs--receiver-name receiver-pos))
                  (operator (cpp-devdocs--operator-after receiver-pos))
-                 (container (cpp-devdocs--container-at-point
-                             method method-pos receiver-pos receiver-name operator))
+                 (container (or field-type
+                                (cpp-devdocs--container-at-point
+                                 method method-pos receiver-pos receiver-name operator)))
                  (name (and container
                             (concat "std::" container
-                                    (if method (concat "::" method) ""))))
+                                    (when (and method (not field-type))
+                                      (concat "::" method)))))
                  (entry (and name (cpp-devdocs--entry name))))
       (unless container
         (cpp-devdocs--report-stopped)

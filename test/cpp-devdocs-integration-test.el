@@ -228,10 +228,10 @@ An unexpected prompt fails the test with the candidates it offered."
  "#include <stack>\n#include <vector>\nstruct S { std::vector<int> x; };\nnamespace b {\nstruct S { std::stack<int> x; };\n}\nvoid f()\n{\n  using b::S;\n  S obj;\n  obj.x.\n}\n"
  "obj.x." nil "std::stack")
 
-(cpp-devdocs-integration--test-error
+(cpp-devdocs-integration--test
  cpp-devdocs-it-reopened-namespace
- "#include <vector>\nnamespace b {\nstruct S { const std::vector<int> x{}; };\n}\nnamespace c { int z; }\nnamespace b {\nvoid f()\n{\n  S obj;\n  obj.x.\n}\n}\n"
- "obj.x." nil "no documented standard type")
+ "#include <vector>\n#include <stack>\nstruct S { std::stack<int> x; };\nnamespace b {\nstruct S { const std::vector<int> x{}; };\n}\nnamespace c { int z; }\nnamespace b {\nvoid f()\n{\n  S obj;\n  obj.x.\n}\n}\n"
+ "obj.x." nil "std::vector")
 
 (cpp-devdocs-integration--test
  cpp-devdocs-it-pointer-chain
@@ -272,6 +272,66 @@ An unexpected prompt fails the test with the candidates it offered."
 
 ;;;; Member names
 
+(cpp-devdocs-integration--test-error
+ cpp-devdocs-it-shadowed-auto-method
+ "#include <vector>\nstd::vector<int> v;\nstruct vector { bool empty(); };\nvector make();\nvoid f(){ auto v = make(); v.empty(); }\n"
+ "v.empty" "empty" "not a standard library type")
+
+(cpp-devdocs-integration--test-error
+ cpp-devdocs-it-unrelated-standard-type-in-expression
+ "#include <vector>\nstruct vector { bool empty(); };\nvoid f(){ vector v; bool r = std::vector<int>().empty() || v.empty(); }\n"
+ "v.empty" "empty" "not a standard library type")
+
+(cpp-devdocs-integration--test
+ cpp-devdocs-it-unqualified-field-method
+ "#include <queue>\nusing namespace std;\nstruct S { priority_queue<int> q; };\nvoid f(S& s){ s.q.empty(); }\n"
+ "q.empty" "empty" "std::priority_queue::empty")
+
+(cpp-devdocs-integration--test
+ cpp-devdocs-it-unqualified-field
+ "#include <queue>\nusing namespace std;\nstruct S { priority_queue<int> q; };\nvoid f(S& s){ (void)s.q; }\n"
+ "s.q" "q" "std::priority_queue")
+
+(cpp-devdocs-integration--test-error
+ cpp-devdocs-it-other-parameter-same-type-name
+ "#include <vector>\nstruct vector {};\nvoid f(vector v, std::vector<int> other){ (void)v; }\n"
+ "(void)v" "v" "not a standard library type")
+
+(cpp-devdocs-integration--test-error
+ cpp-devdocs-it-auto-initializer-argument
+ "#include <vector>\nstruct vector {};\nvector make(std::vector<int>);\nvoid f(){ auto v = make(std::vector<int>{}); (void)v; }\n"
+ "(void)v" "v" "not a standard library type")
+
+(cpp-devdocs-integration--test
+ cpp-devdocs-it-unqualified-bare-variable
+ "#include <queue>\nusing namespace std;\nvoid f(){ priority_queue<int> q; (void)q; }\n"
+ "(void)q" "q" "std::priority_queue")
+
+(cpp-devdocs-integration--test
+ cpp-devdocs-it-method-on-index
+ "#include <vector>\n#include <queue>\nvoid f(){ std::vector<std::priority_queue<int>> h(1); h[0].empty(); }\n"
+ "h[0].empty" "empty" "std::priority_queue::empty")
+
+(cpp-devdocs-integration--test
+ cpp-devdocs-it-method-on-return
+ "#include <queue>\nstd::priority_queue<int> make();\nvoid f(){ make().empty(); }\n"
+ "make().empty" "empty" "std::priority_queue::empty")
+
+(cpp-devdocs-integration--test
+ cpp-devdocs-it-method-on-auto
+ "#include <queue>\nusing namespace std;\npriority_queue<int> make();\nvoid f(){ auto q = make(); q.empty(); }\n"
+ "q.empty" "empty" "std::priority_queue::empty")
+
+(cpp-devdocs-integration--test
+ cpp-devdocs-it-method-on-iterator
+ "#include <vector>\nvoid f(){ std::vector<std::vector<int>> a(1); auto it = a.begin(); it->empty(); }\n"
+ "it->empty" "empty" "std::vector::empty")
+
+(cpp-devdocs-integration--test
+ cpp-devdocs-it-method-across-lines
+ "#include <queue>\nusing namespace std;\nvoid f(){ priority_queue<int> q; q\n  . /* comment */\n  empty(); }\n"
+ "empty" "empty" "std::priority_queue::empty")
+
 (cpp-devdocs-integration--test
  cpp-devdocs-it-priority-queue-method
  "#include <queue>\nusing namespace std;\nstruct Node { int v; };\nint main() {\n  priority_queue<Node *> que;\n  que.push(nullptr);\n}\n"
@@ -293,6 +353,17 @@ An unexpected prompt fails the test with the candidates it offered."
  "foo()." nil "no documented standard type")
 
 ;;;; Request economy with a real server
+
+(ert-deftest cpp-devdocs-it-many-previous-uses ()
+  "Earlier uses of a receiver must not consume the lookup budget."
+  (skip-unless (cpp-devdocs-integration--available-p))
+  (let ((result (cpp-devdocs-integration--lookup
+                 (concat "#include <queue>\nusing namespace std;\nvoid f(){ priority_queue<int> q;\n"
+                         (apply #'concat (make-list 30 "q.push(1);\n"))
+                         "q.empty(); }\n")
+                 "q.empty" "empty" 'cpp-devdocs-it-many-previous-uses)))
+    (should (equal (plist-get result :name) "std::priority_queue::empty"))
+    (should (<= (plist-get result :requests) 3))))
 
 (ert-deftest cpp-devdocs-it-request-count ()
   "A bare dot settles with a handful of requests against a real clangd."
