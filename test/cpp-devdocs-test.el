@@ -895,6 +895,35 @@ of conflicting with it, so the code is valid and the field is `b::S's."
                   "push_back")))
     (should (equal (plist-get result :name) "std::vector::push_back"))))
 
+(ert-deftest cpp-devdocs-test-method-without-provider ()
+  "Use the receiver when clangd omits the header and namespace."
+  (let ((result (cpp-devdocs-test--lookup
+                 '((("push_back" . "v.push_back(1);")
+                    . "### instance-method `push_back`\n// In vector<int>\n")
+                   (("v" . "v.push_back(1);")
+                    . "### variable `v`\nType: `std::vector<int>`\n"))
+                 "void f(){
+  std::vector<int> v;
+  v.push_back(1);
+}"
+                 "push_back")))
+    (should (equal (plist-get result :name) "std::vector::push_back"))))
+
+(ert-deftest cpp-devdocs-test-priority-queue-using-namespace ()
+  "Only the type at the declaration identifies the standard namespace."
+  (let* ((var "### variable `bheap`\nType: `priority_queue<int>`\n")
+         (result (cpp-devdocs-test--lookup
+                  `((("empty" . "bheap.empty()")
+                     . "### instance-method `empty`\n// In priority_queue<int, vector<int>, less<int>>\n")
+                    (("bheap" . "bheap.empty()") . ,var)
+                    (("bheap" . "bheap.push(1);") . ,var)
+                    (("bheap" . "priority_queue<int> bheap;") . ,var)
+                    (("priority_queue" . "priority_queue<int> bheap;")
+                     . "### class `priority_queue<int>`\n// In namespace std\n"))
+                  "using namespace std;\nint main() {\n  priority_queue<int> bheap;\n  bheap.push(1);\n  bheap.empty()\n}"
+                  "bheap.emp")))
+    (should (equal (plist-get result :name) "std::priority_queue::empty"))))
+
 ;;; Request economy
 
 (ert-deftest cpp-devdocs-test-one-hover-per-position ()

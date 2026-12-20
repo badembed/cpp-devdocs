@@ -1035,11 +1035,22 @@ type where the declaration spells it, which is where clangd writes
      (namespace nil)
      ((plist-get info :qualified) t)
      ((cpp-devdocs--stopped-p) nil)
-     (t (let ((token (or (plist-get info :raw-head) (plist-get info :name))))
-          (seq-some (lambda (pos)
-                      (let ((owner (cpp-devdocs--hover-owner (cpp-devdocs--hover pos))))
-                        (and owner (plist-get owner :qualified))))
-                    (cpp-devdocs--type-token-positions token position)))))))
+     (t
+      (let* ((token (or (plist-get info :raw-head) (plist-get info :name)))
+             (variable (and (plist-get info :at)
+                            (cpp-devdocs--plain-receiver-p position)
+                            (cpp-devdocs--receiver-name position)))
+             (positions (cpp-devdocs--type-token-positions token position)))
+        ;; With "using namespace std", clangd may omit the namespace on
+        ;; both the method and the variable.  Find the spelled type, walking
+        ;; past earlier uses of the same variable within the request budget.
+        (while (and variable (not positions) (not (cpp-devdocs--stopped-p))
+                    (setq position (cpp-devdocs--declaration-position variable position)))
+          (setq positions (cpp-devdocs--type-token-positions token position)))
+        (seq-some (lambda (pos)
+                    (let ((owner (cpp-devdocs--hover-owner (cpp-devdocs--hover pos))))
+                      (and owner (plist-get owner :qualified))))
+                  positions))))))
 
 (defun cpp-devdocs--type-container (info position)
   "Return the container name documented for type INFO, or nil.
@@ -1077,7 +1088,24 @@ are not guessed from then."
                                (t (cpp-devdocs--hover receiver-pos))))
          (chain nil))
     (or
-     (and method (cpp-devdocs--type-container (cpp-devdocs--hover-owner hover) nil))
+     ;; On a bare variable or type there is no member access to parse.
+     (and (not method) (not receiver-pos)
+          (cpp-devdocs--type-container
+           (or (cpp-devdocs--hover-type hover nil hover-pos)
+               (cpp-devdocs--hover-owner hover))
+           hover-pos))
+     (when-let* ((owner (and method (cpp-devdocs--hover-owner hover))))
+       ;; clangd can print "// In vector<int>" even for std::vector.
+       ;; Confirm an ambiguous owner against the actual receiver.
+       (let ((receiver (and receiver-pos
+                            (not (plist-get owner :namespace))
+                            (not (plist-get owner :qualified))
+                            (cpp-devdocs--hover-type receiver-hover operator receiver-pos))))
+         (cpp-devdocs--type-container
+          (if (and receiver (equal (plist-get receiver :name) (plist-get owner :name)))
+              receiver
+            owner)
+          nil)))
      (and receiver-pos
           (cpp-devdocs--type-container
            (cpp-devdocs--hover-type receiver-hover operator receiver-pos) receiver-pos))
